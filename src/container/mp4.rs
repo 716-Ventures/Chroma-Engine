@@ -1378,6 +1378,17 @@ fn codec_config_from_sample_entry(
                     description: atom.payload.to_vec(),
                 });
             }
+            kind if kind == *b"dec3"
+                && entry.codec_fourcc == *b"ec-3"
+                && crate::codec::ac3::eac3_joc_complexity(atom.payload).is_some() =>
+            {
+                return Some(SampleEntryCodecConfig {
+                    box_type: atom.kind,
+                    codec_string: Some("ec-3".to_string()),
+                    nalu_length_size: None,
+                    description: atom.payload.to_vec(),
+                });
+            }
             _ => {}
         }
     }
@@ -1579,7 +1590,7 @@ fn parse_sample_entry(codec_fourcc: [u8; 4], payload: &[u8]) -> SampleEntryInfo 
     } else if is_audio_sample_entry(&codec_fourcc) && payload.len() >= 28 {
         out.channels = read_u16(&payload[16..18]).map(u32::from);
         out.sample_rate = read_u32(&payload[24..28]).map(|v| v >> 16);
-        out.atmos = parse_audio_sample_entry_atmos(codec_fourcc, payload);
+        out.atmos = config.is_some_and(|config| config.box_type == *b"dec3");
     }
 
     out
@@ -1595,69 +1606,6 @@ fn parse_video_sample_entry_pixel_format(codec_fourcc: [u8; 4], payload: &[u8]) 
         }
     }
     None
-}
-
-fn parse_audio_sample_entry_atmos(codec_fourcc: [u8; 4], payload: &[u8]) -> bool {
-    if codec_fourcc != *b"ec-3" {
-        return false;
-    }
-    let Some(child_boxes) = sample_entry_child_boxes(Mp4TrackKind::Audio, codec_fourcc, payload)
-    else {
-        return false;
-    };
-    AtomIter::new(child_boxes)
-        .any(|atom| atom.kind == *b"dec3" && dec3_has_eac3_extension_type_a(atom.payload))
-}
-
-fn dec3_has_eac3_extension_type_a(payload: &[u8]) -> bool {
-    let mut bits = BitReader::new(payload);
-    if bits.read(13).is_none() {
-        return false;
-    }
-    let Some(num_ind_sub) = bits.read(3) else {
-        return false;
-    };
-    for _ in 0..=num_ind_sub {
-        if bits.read(24).is_none() {
-            return false;
-        }
-        let Some(num_dep_sub) = bits.read(4) else {
-            return false;
-        };
-        let dependent_bits = if num_dep_sub == 0 { 1 } else { 9 };
-        if bits.read(dependent_bits).is_none() {
-            return false;
-        }
-    }
-    bits.read(7).is_some() && bits.read(1) == Some(1)
-}
-
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    bit_offset: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            bit_offset: 0,
-        }
-    }
-
-    fn read(&mut self, bit_count: usize) -> Option<u32> {
-        if bit_count > 32 || self.bit_offset.saturating_add(bit_count) > self.bytes.len() * 8 {
-            return None;
-        }
-        let mut value = 0_u32;
-        for _ in 0..bit_count {
-            let byte = self.bytes[self.bit_offset / 8];
-            let bit = (byte >> (7 - (self.bit_offset % 8))) & 1;
-            value = (value << 1) | u32::from(bit);
-            self.bit_offset += 1;
-        }
-        Some(value)
-    }
 }
 
 fn parse_video_sample_entry_dynamic_range(
@@ -2475,6 +2423,13 @@ mod tests {
         let meta = parse_basic_metadata(&data);
         assert_eq!(meta.tracks.len(), 1);
         assert!(meta.tracks[0].atmos);
+        let config = parse_codec_config(&data, Some("a0")).unwrap();
+        assert_eq!(config.config_box.as_deref(), Some("dec3"));
+        assert_eq!(config.codec_string.as_deref(), Some("ec-3"));
+        assert_eq!(
+            config.description_hex,
+            Some(hex_string(dec3_with_extension_type_a()))
+        );
     }
 
     #[test]
@@ -3327,7 +3282,7 @@ mod tests {
         let mut bits = TestBitWriter::default();
         bits.write(0, 13);
         bits.write(0, 3);
-        bits.write(0, 24);
+        bits.write(0x10078, 19); // E-AC-3 bitstream ID and 5.1 coding mode.
         bits.write(0, 4);
         bits.write(0, 1);
         bits.write(0, 7);

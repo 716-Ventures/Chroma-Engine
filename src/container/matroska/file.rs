@@ -346,6 +346,46 @@ impl MatroskaFileIndex {
         }
         Ok(found.iter().all(|v| *v))
     }
+
+    /// Inspect only the first packet of each selected E-AC-3 track.
+    pub(crate) fn eac3_joc_complexities(
+        &self,
+        source: &MediaSource,
+        tracks: &[&str],
+        end: u64,
+    ) -> Result<Vec<Option<u8>>> {
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        source.validate_current()?;
+        let mut selected = tracks
+            .iter()
+            .map(|id| select_chunk_track(&self.metadata.tracks, Some(id)).map(|track| track.number))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow::anyhow!("Missing E-AC-3 sample track"))?
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        let mut complexities = vec![None; selected.len()];
+        self.for_each_block_until(source, 0, end, |block, time| {
+            if time < end
+                && let Some(i) = selected
+                    .iter()
+                    .position(|number| *number == Some(block.track_number))
+                && let Some(frame) = block.frames.first()
+            {
+                // Only the first E-AC-3 syncframe is needed. Its 11-bit size
+                // field limits a complete syncframe to 4096 bytes.
+                let bytes =
+                    source.read_at(frame.payload_offset, frame.payload_size.min(4096) as usize)?;
+                complexities[i] = crate::codec::ac3::eac3_syncframe_joc_complexity(&bytes);
+                selected[i] = None;
+            }
+            Ok(selected.iter().all(Option::is_none))
+        })?;
+        source.validate_current()?;
+        Ok(complexities)
+    }
     fn for_each_block(
         &self,
         source: &MediaSource,
@@ -1086,6 +1126,60 @@ mod tests {
             .packets(&other, &["a0"], 0, 1000)
             .unwrap();
         assert!(other.io_stats().2 > source.io_stats().2);
+    }
+
+    #[test]
+    fn matroska_streaming_manifest_reports_joc_for_the_matching_audio_track() {
+        let audio_track = |number| {
+            element(
+                0xae,
+                &[
+                    element(0xd7, &[number]),
+                    element(0x83, &[2]),
+                    element(0x86, b"A_EAC3"),
+                ]
+                .concat(),
+            )
+        };
+        let mut joc = [0; 32];
+        joc[..9].copy_from_slice(&[0x0b, 0x77, 0x00, 0x0f, 0x3f, 0x87, 0xc4, 0x10, 0x11]);
+        let mut plain = joc;
+        plain[6..].fill(0);
+        plain[6] = 0xc0;
+        let tracks = element(0x1654_ae6b, &[audio_track(1), audio_track(2)].concat());
+        let cluster = element(
+            0x1f43_b675,
+            &[
+                element(0xe7, &[0]),
+                block(2, 0, 0x80, &joc),
+                block(1, 0, 0x80, &plain),
+            ]
+            .concat(),
+        );
+        let bytes = [
+            element(0x1a45_dfa3, &[]),
+            element(0x1853_8067, &[tracks, cluster].concat()),
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("joc.mkv");
+        std::fs::write(&path, bytes).unwrap();
+        let source = MediaSource::open_packet_copy(&path).unwrap();
+        let manifest = crate::playback_manifest::build_file_matroska_streaming_manifest(
+            &source,
+            &path,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(manifest.tracks.len(), 2);
+        assert_eq!(manifest.tracks[0].eac3_joc_complexity, None);
+        assert_eq!(manifest.tracks[1].eac3_joc_complexity, Some(16));
+        assert!(
+            manifest
+                .tracks
+                .iter()
+                .all(|track| track.time_window_addressed)
+        );
     }
 
     #[test]

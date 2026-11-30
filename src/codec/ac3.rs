@@ -14,6 +14,7 @@ pub struct Ac3SpecificBox {
 pub struct Eac3SpecificBox {
     pub data_rate: u16,
     pub independent_substreams: Vec<Eac3Substream>,
+    pub joc_complexity: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +86,46 @@ impl Eac3SpecificBox {
             writer.bytes_written()
         };
         out.truncate(bytes_written);
+        if let Some(complexity) = self.joc_complexity {
+            out.extend_from_slice(&[1, complexity]);
+        }
         out
     }
+}
+
+/// Reads Dolby's extension type A complexity index from an EC3SpecificBox payload.
+pub(crate) fn eac3_joc_complexity(payload: &[u8]) -> Option<u8> {
+    // Annex F allows up to eight four-byte independent substream entries.
+    if payload.len() > 2 + 8 * 4 + 2 {
+        return None;
+    }
+    let mut bits = BitReader::new(payload);
+    bits.skip(13).ok()?;
+    let num_ind_sub = bits.read(3).ok()?;
+    for _ in 0..=num_ind_sub {
+        bits.skip(19).ok()?;
+        let num_dep_sub = bits.read(4).ok()?;
+        bits.skip(if num_dep_sub == 0 { 1 } else { 9 }).ok()?;
+    }
+    let extension = bits.read(8).ok()?;
+    let complexity = bits.read(8).ok()?;
+    extension_type_a_complexity(extension, complexity)
+}
+
+fn extension_type_a_complexity(flags: u8, complexity: u8) -> Option<u8> {
+    (flags == 1 && (1..=16).contains(&complexity)).then_some(complexity)
+}
+
+/// Reads JOC metadata from the first independent E-AC-3 syncframe in an access unit.
+pub(crate) fn eac3_syncframe_joc_complexity(access_unit: &[u8]) -> Option<u8> {
+    let header = parse_eac3_header(access_unit).ok()?;
+    if header.frame_type != 0 || header.substream_id != 0 {
+        return None;
+    }
+    let frame = access_unit.get(2..header.frame_size)?;
+    let bsi = oxideav_ac3::eac3::bsi::parse(frame).ok()?;
+    let extension = bsi.addbsi.as_ref()?.payload();
+    extension_type_a_complexity(*extension.first()?, *extension.get(1)?)
 }
 
 pub fn parse_ac3_specific_box(frame: &[u8]) -> Result<Ac3SpecificBox> {
@@ -187,6 +226,7 @@ pub fn parse_eac3_specific_box(access_unit: &[u8]) -> Result<Eac3SpecificBox> {
     Ok(Eac3SpecificBox {
         data_rate,
         independent_substreams: independent,
+        joc_complexity: eac3_syncframe_joc_complexity(access_unit),
     })
 }
 
@@ -407,6 +447,36 @@ mod tests {
         let dec3 = parse_eac3_specific_box(&access_unit).expect("eac3");
         assert_eq!(dec3.independent_substreams[0].num_dep_sub, 1);
         assert_ne!(dec3.independent_substreams[0].chan_loc, 0);
+    }
+
+    #[test]
+    fn copies_confirmed_eac3_joc_metadata_from_syncframe_into_dec3() {
+        let mut frame = eac3_frame(0, 0, 32, false);
+        let plain = parse_eac3_specific_box(&frame).unwrap().dec3_payload();
+        assert_eq!(eac3_joc_complexity(&plain), None);
+
+        let mut writer = BitWriter {
+            bytes: &mut frame[2..],
+            bit_offset: 37, // Past mixmdate and infomdate in the test frame.
+        };
+        writer.write(1, 1); // addbsie
+        writer.write(6, 1); // Two bytes of addbsi.
+        writer.write(8, 1); // Extension type A.
+        writer.write(8, 16);
+
+        let box_payload = parse_eac3_specific_box(&frame).unwrap().dec3_payload();
+        assert_eq!(box_payload, [plain.as_slice(), &[1, 16]].concat());
+        assert_eq!(eac3_joc_complexity(&box_payload), Some(16));
+        assert_eq!(
+            eac3_joc_complexity(&box_payload[..box_payload.len() - 1]),
+            None
+        );
+        assert_eq!(eac3_syncframe_joc_complexity(&frame[..16]), None);
+        for invalid in [0, 17] {
+            let mut invalid_payload = box_payload.clone();
+            *invalid_payload.last_mut().unwrap() = invalid;
+            assert_eq!(eac3_joc_complexity(&invalid_payload), None);
+        }
     }
 
     fn eac3_frame(

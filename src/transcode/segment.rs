@@ -1076,7 +1076,7 @@ fn prepare_mp4_transcode(
         bail!("selected MP4/MOV video track produced no transcode segments");
     }
     let mut prepared_audio = PreparedAudioTrack::from(audio_track);
-    if matches!(prepared_audio.codec.as_str(), "aac" | "flac" | "alac") {
+    if matches!(prepared_audio.codec.as_str(), "aac" | "flac" | "alac") || audio_track.atmos {
         prepared_audio.codec_private = Some(mp4_decoder_config(bytes, &audio_track_id, "audio")?);
     }
     let mut prepared_video = PreparedVideoTrack::from(video_track);
@@ -1181,7 +1181,11 @@ impl From<&MatroskaTrack> for PreparedAudioTrack {
             codec: track.codec.clone(),
             channels: track.channels.unwrap_or(2),
             sample_rate: track.sample_rate.unwrap_or(48_000),
-            codec_private: track.codec_private.clone(),
+            codec_private: track
+                .codec_private
+                .as_ref()
+                .filter(|_| track.codec != "eac3")
+                .cloned(),
         }
     }
 }
@@ -2273,9 +2277,16 @@ fn native_audio_sample_entry(
             })
         }
         "eac3" => {
-            let access_unit = first_sample_payload(samples, payload)?;
+            let dec3 = match &track.codec_private {
+                Some(config) if crate::codec::ac3::eac3_joc_complexity(config).is_some() => {
+                    config.clone()
+                }
+                _ => {
+                    parse_eac3_specific_box(first_sample_payload(samples, payload)?)?.dec3_payload()
+                }
+            };
             Ok(Fmp4SampleEntry::Eac3 {
-                dec3: parse_eac3_specific_box(access_unit)?.dec3_payload(),
+                dec3,
                 channel_count: track.channels.min(u32::from(u16::MAX)) as u16,
                 sample_rate: track.sample_rate,
             })

@@ -67,6 +67,9 @@ pub struct ManifestTrack {
     pub channels: Option<u32>,
     /// Audio sample rate for audio tracks.
     pub sample_rate: Option<u32>,
+    /// Dolby Digital Plus JOC complexity index from the source configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eac3_joc_complexity: Option<u8>,
     /// Whether the container marks this track as default.
     pub default: bool,
     /// Whether the container marks this subtitle track as forced.
@@ -266,6 +269,24 @@ fn build_file_matroska_manifest_mode(
         }
     }
     let mut plans = plans.into_iter();
+    let eac3_ids = selected
+        .iter()
+        .filter(|(_, track)| track.kind == MatroskaTrackKind::Audio && track.codec == "eac3")
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let mut joc = if eac3_ids.is_empty() {
+        Vec::new()
+    } else {
+        source
+            .matroska_index()?
+            .eac3_joc_complexities(
+                source,
+                &eac3_ids,
+                metadata.duration_ms.unwrap_or(30_000).min(30_000),
+            )
+            .unwrap_or_default()
+    }
+    .into_iter();
     for (id, track) in selected {
         let time_window_addressed = streaming && track.kind == MatroskaTrackKind::Audio;
         let chunks = if time_window_addressed {
@@ -298,6 +319,12 @@ fn build_file_matroska_manifest_mode(
             title: track.name.clone(),
             channels: track.channels,
             sample_rate: track.sample_rate,
+            eac3_joc_complexity: if track.kind == MatroskaTrackKind::Audio && track.codec == "eac3"
+            {
+                joc.next().flatten()
+            } else {
+                None
+            },
             default: track.default,
             forced: track.forced,
             config_box: matroska_config_box(track, private).map(str::to_string),
@@ -307,6 +334,7 @@ fn build_file_matroska_manifest_mode(
             time_window_addressed,
         });
     }
+    source.validate_current()?;
     Ok(NativePlaybackManifest {
         schema_version: 2,
         source_path: source_path.display().to_string(),
@@ -457,6 +485,12 @@ fn manifest_track(bytes: &[u8], track_id: &str, target_ms: u64) -> Option<Manife
         title: track_meta.and_then(|track| track.title.clone()),
         channels: track_meta.and_then(|track| track.channels),
         sample_rate: track_meta.and_then(|track| track.sample_rate),
+        eac3_joc_complexity: config
+            .config_box
+            .as_deref()
+            .filter(|name| *name == "dec3")
+            .and_then(|_| hex_bytes(config.description_hex.as_deref()?))
+            .and_then(|payload| crate::codec::ac3::eac3_joc_complexity(&payload)),
         default: track_meta.map(|track| track.default).unwrap_or(false),
         forced: track_meta.map(|track| track.forced).unwrap_or(false),
         config_box: config.config_box,
@@ -562,6 +596,7 @@ fn matroska_manifest_track(
         title: track.name.clone(),
         channels: track.channels,
         sample_rate: track.sample_rate,
+        eac3_joc_complexity: None,
         default: track.default,
         forced: track.forced,
         config_box: matroska_config_box(track, private).map(str::to_string),
