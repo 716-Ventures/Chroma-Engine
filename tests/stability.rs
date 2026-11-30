@@ -93,6 +93,72 @@ fn retained_native_copy_audio_seek_cancel_and_admission() {
     }
 }
 
+#[test]
+fn separate_eac3_window_writes_aligned_single_track_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("atmos.mkv");
+    let mut audio_frame = [0; 32];
+    audio_frame[..9].copy_from_slice(&[0x0b, 0x77, 0x00, 0x0f, 0x3f, 0x87, 0xc4, 0x10, 0x11]);
+    std::fs::write(&source, fixture::mkv_with_audio(4, Some(&audio_frame))).unwrap();
+    let output = dir.path().join("split");
+    let init = output.join("init.mp4");
+    let run_window = |start, count, include_init| {
+        let mut command = assert_cmd::Command::cargo_bin("chroma-engine").unwrap();
+        command
+            .arg("transcode-fmp4-segments")
+            .arg(&source)
+            .arg(&output)
+            .args(["--separate-audio", "--segment-ms", "1000", "--start-index"])
+            .arg(start)
+            .arg("--count")
+            .arg(count);
+        if include_init {
+            command.arg("--init-output").arg(&init);
+        }
+        command.assert().success();
+    };
+    run_window("0", "2", true);
+    run_window("1", "2", false); // Retry segment one from a fresh session.
+
+    let video_init = std::fs::read(init).unwrap();
+    let audio_init = std::fs::read(output.join("audio-init.mp4")).unwrap();
+    assert_eq!(
+        video_init.windows(4).filter(|tag| *tag == b"trak").count(),
+        1
+    );
+    assert_eq!(
+        audio_init.windows(4).filter(|tag| *tag == b"trak").count(),
+        1
+    );
+    assert!(video_init.windows(4).any(|tag| tag == b"avcC"));
+    assert!(
+        audio_init
+            .windows(11)
+            .any(|bytes| bytes.starts_with(b"dec3") && bytes.ends_with(&[1, 16]))
+    );
+    for index in 0..3 {
+        let video = std::fs::read(output.join(format!("seg-{index:05}.m4s"))).unwrap();
+        let audio = std::fs::read(output.join(format!("audio-seg-{index:05}.m4s"))).unwrap();
+        for (fragment, track_id) in [(&video, 1_u8), (&audio, 2_u8)] {
+            let mut headers = fragment
+                .windows(12)
+                .filter(|bytes| bytes.starts_with(b"tfhd"));
+            assert_eq!(headers.next().unwrap()[8..12], [0, 0, 0, track_id]);
+            assert!(headers.next().is_none());
+            let mfhd = fragment
+                .windows(12)
+                .find(|bytes| bytes.starts_with(b"mfhd"))
+                .unwrap();
+            assert_eq!(mfhd[8..12], [0, 0, 0, index as u8 + 1]);
+        }
+        assert!(
+            audio
+                .windows(audio_frame.len())
+                .any(|sample| sample == audio_frame)
+        );
+    }
+}
+
 // Isolate source mutation checks: a SIGBUS/abort is a failing child exit, not
 // something the parent test suite can accidentally mistake for a Rust error.
 #[test]

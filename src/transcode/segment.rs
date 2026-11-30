@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 mod audio_pipeline;
 mod metrics;
@@ -545,6 +545,54 @@ impl NativeFmp4TranscodeSession {
         Ok(outputs)
     }
 
+    /// Writes aligned video-only and E-AC-3-only assets from the same source windows.
+    pub(crate) fn write_separate_audio_window(
+        &mut self,
+        output_dir: &Path,
+        init_output: Option<&Path>,
+        start_index: u32,
+        count: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.options.video_mode == NativeFmp4VideoMode::Copy
+                && self.prepared.audio_track.codec == "eac3",
+            "separate audio requires packet-copy video and E-AC-3 audio"
+        );
+        anyhow::ensure!(count > 0, "separate audio requires at least one segment");
+        validate_segment_window(start_index, count, self.prepared.video_chunks.chunks.len())?;
+        self.validate_output_cache(&output_dir.join("audio-init.mp4"))?;
+        if let Some(init_output) = init_output {
+            self.validate_output_cache(init_output)?;
+        }
+        self.prepared.separate_audio = true;
+        let result = (|| {
+            for offset in 0..count {
+                let index = start_index
+                    .checked_add(offset)
+                    .context("segment index overflow")?;
+                let segment = self.render(index)?;
+                self.source.validate_current()?;
+                let _timer = StageTimer::new(&self.metrics.publish);
+                let audio = segment
+                    .separate_audio
+                    .context("missing separate audio fragment")?;
+                if let Some(init_output) = init_output.filter(|_| offset == 0) {
+                    publish_bytes(&output_dir.join("audio-init.mp4"), &audio.init)?;
+                    publish_bytes(init_output, &segment.init_segment)?;
+                }
+                audio
+                    .media
+                    .publish(&output_dir.join(format!("audio-seg-{index:05}.m4s")))?;
+                segment
+                    .media_segment
+                    .publish(&output_dir.join(format!("seg-{index:05}.m4s")))?;
+            }
+            Ok(())
+        })();
+        self.prepared.separate_audio = false;
+        result
+    }
+
     /// Writes an fMP4 HLS media playlist for a planned contiguous window.
     pub fn write_media_playlist(
         &self,
@@ -717,12 +765,18 @@ struct TranscodedSegment {
     audio_codec: String,
     init_segment: Vec<u8>,
     media_segment: crate::fmp4::OwnedMediaFragment,
+    separate_audio: Option<SeparateAudioSegment>,
     decoded_video_frames: usize,
     video_sample_count: usize,
     encoded_video_frames: usize,
     encoded_audio_frames: usize,
     first_video_pts: Option<TimePoint>,
     first_audio_pts: Option<TimePoint>,
+}
+
+struct SeparateAudioSegment {
+    init: Vec<u8>,
+    media: crate::fmp4::OwnedMediaFragment,
 }
 
 struct VideoSegment {
@@ -757,6 +811,7 @@ struct PreparedTranscode {
     decoder_config: Vec<u8>,
     video_chunks: ChunkPlan,
     source_index: PreparedSourceIndex,
+    separate_audio: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1028,6 +1083,7 @@ fn prepare_matroska_transcode(
         decoder_config,
         video_chunks,
         source_index: PreparedSourceIndex::Matroska,
+        separate_audio: false,
     })
 }
 
@@ -1099,6 +1155,7 @@ fn prepare_mp4_transcode(
             video_packets: video_index.packets,
             audio_packets: audio_index.packets,
         },
+        separate_audio: false,
     })
 }
 
@@ -1347,7 +1404,7 @@ fn transcode_prepared_segment(
         }),
         _ => None,
     };
-    let tracks = vec![
+    let tracks = [
         Fmp4Track {
             id: VIDEO_TRACK_ID,
             kind: Fmp4TrackKind::Video,
@@ -1367,6 +1424,11 @@ fn transcode_prepared_segment(
             sample_entry: audio_segment.sample_entry,
         },
     ];
+    let init_tracks = if prepared.separate_audio {
+        &tracks[..1]
+    } else {
+        &tracks[..]
+    };
     let init = if streaming_audio {
         let duration = prepared
             .video_chunks
@@ -1379,16 +1441,43 @@ fn transcode_prepared_segment(
                     .saturating_add(chunk.duration.as_millis())
             })
             .unwrap_or(0);
-        crate::fmp4::init_segment_with_edits(&tracks, &[(AUDIO_TRACK_ID, 1024, duration)])?
+        crate::fmp4::init_segment_with_edits(init_tracks, &[(AUDIO_TRACK_ID, 1024, duration)])?
     } else {
-        init_segment(&tracks)?
+        init_segment(init_tracks)?
     };
-    let media = crate::fmp4::OwnedMediaFragment::new(
-        index.saturating_add(1),
-        vec![video_segment.fragment, audio_segment.fragment],
-        &[tracks[0].timescale, tracks[1].timescale],
-        source.policy().output_bytes,
-    )?;
+    let sequence = index.saturating_add(1);
+    let limit = source.policy().output_bytes;
+    let (media, separate_audio) = if prepared.separate_audio {
+        let video = crate::fmp4::OwnedMediaFragment::new(
+            sequence,
+            vec![video_segment.fragment],
+            &[tracks[0].timescale],
+            limit,
+        )?;
+        let audio = crate::fmp4::OwnedMediaFragment::new(
+            sequence,
+            vec![audio_segment.fragment],
+            &[tracks[1].timescale],
+            limit,
+        )?;
+        source.policy().check(
+            "separate output fragments",
+            video.len().saturating_add(audio.len()),
+            limit,
+        )?;
+        let init = init_segment(&tracks[1..])?;
+        (video, Some(SeparateAudioSegment { init, media: audio }))
+    } else {
+        (
+            crate::fmp4::OwnedMediaFragment::new(
+                sequence,
+                vec![video_segment.fragment, audio_segment.fragment],
+                &[tracks[0].timescale, tracks[1].timescale],
+                limit,
+            )?,
+            None,
+        )
+    };
 
     Ok(TranscodedSegment {
         avc,
@@ -1398,6 +1487,7 @@ fn transcode_prepared_segment(
         audio_codec: audio_segment.codec,
         init_segment: init,
         media_segment: media,
+        separate_audio,
         decoded_video_frames: video_segment.decoded_frame_count,
         video_sample_count: video_segment.sample_count,
         encoded_video_frames: video_segment.encoded_frame_count,
@@ -2973,6 +3063,7 @@ mod tests {
 #[test]
 fn failed_pipeline_is_recreated_before_retrying_next_segment() {
     let prepared = PreparedTranscode {
+        separate_audio: false,
         video_track_id: "v0".into(),
         audio_track_id: "a0".into(),
         video_track: PreparedVideoTrack {

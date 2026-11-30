@@ -272,6 +272,9 @@ enum Command {
         #[arg(long)]
         preserve_frames: bool,
         output_dir: PathBuf,
+        /// Write separate video and E-AC-3 fragments, with audio files prefixed by audio-.
+        #[arg(long)]
+        separate_audio: bool,
         #[arg(long)]
         init_output: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -1013,6 +1016,7 @@ pub fn run() -> Result<()> {
             input,
             preserve_frames,
             output_dir,
+            separate_audio,
             init_output,
             start_index,
             count,
@@ -1025,7 +1029,7 @@ pub fn run() -> Result<()> {
             audio_bitrate,
             video_mode,
         } => {
-            let session = NativeFmp4TranscodeSession::open(
+            let mut session = NativeFmp4TranscodeSession::open(
                 &input,
                 NativeFmp4TranscodeOptions {
                     video_track_id: video_track,
@@ -1039,6 +1043,24 @@ pub fn run() -> Result<()> {
                     video_mode: video_mode.into(),
                 },
             )?;
+            if separate_audio {
+                session.write_separate_audio_window(
+                    &output_dir,
+                    init_output.as_deref(),
+                    start_index,
+                    count,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "plan": session.plan(),
+                        "stats": session.stats(),
+                        "startIndex": start_index,
+                        "count": count,
+                    }))?
+                );
+                return Ok(());
+            }
             let mut init = None;
             let mut segments = Vec::new();
             let mut init_uri = None;

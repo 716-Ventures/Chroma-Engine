@@ -24,6 +24,10 @@ fn block(track: u8, time: i16, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn modern_mkv(seconds: u32) -> Vec<u8> {
+    mkv_with_audio(seconds, None)
+}
+
+pub fn mkv_with_audio(seconds: u32, eac3_frame: Option<&[u8]>) -> Vec<u8> {
     assert!((1..=3600).contains(&seconds));
     let format = RawVideoFormat {
         width: 32,
@@ -62,21 +66,29 @@ pub fn modern_mkv(seconds: u32) -> Vec<u8> {
         &[1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0],
     ]
     .concat();
-    let audio = element(
-        0xae,
-        &[
-            uint(0xd7, 2),
-            uint(0x83, 2),
-            element(0x86, b"A_OPUS"),
-            element(0x63a2, &opus_head),
-            uint(0x23e383, 20_000_000),
-            element(
-                0xe1,
-                &[uint(0x9f, 2), element(0xb5, &48_000f64.to_be_bytes())].concat(),
-            ),
-        ]
-        .concat(),
-    );
+    let (audio_codec, audio_interval, audio_channels, audio_payload) = match eac3_frame {
+        Some(frame) => (b"A_EAC3", 32, 6, frame),
+        None => (b"A_OPUS", 20, 2, [0xf8, 0xff, 0xfe].as_slice()),
+    };
+    let mut audio = [
+        uint(0xd7, 2),
+        uint(0x83, 2),
+        element(0x86, audio_codec),
+        uint(0x23e383, audio_interval * 1_000_000),
+        element(
+            0xe1,
+            &[
+                uint(0x9f, audio_channels),
+                element(0xb5, &48_000f64.to_be_bytes()),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    if eac3_frame.is_none() {
+        audio.extend(element(0x63a2, &opus_head));
+    }
+    let audio = element(0xae, &audio);
     let mut segment = [
         element(
             0x1549a966,
@@ -91,11 +103,13 @@ pub fn modern_mkv(seconds: u32) -> Vec<u8> {
     .concat();
     for second in 0..seconds {
         let mut cluster = uint(0xe7, u64::from(second) * 1000);
-        for time in (0..1000).step_by(20) {
+        for time in 0..1000_i16 {
             if time % 500 == 0 {
                 cluster.extend(block(1, time, &encoded.frames[0].payload));
             }
-            cluster.extend(block(2, time, &[0xf8, 0xff, 0xfe]));
+            if (u64::from(second) * 1000 + time as u64).is_multiple_of(audio_interval) {
+                cluster.extend(block(2, time, audio_payload));
+            }
         }
         segment.extend(element(0x1f43b675, &cluster));
     }
