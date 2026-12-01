@@ -100,6 +100,16 @@ fn separate_eac3_window_writes_aligned_single_track_assets() {
     let mut audio_frame = [0; 32];
     audio_frame[..9].copy_from_slice(&[0x0b, 0x77, 0x00, 0x0f, 0x3f, 0x87, 0xc4, 0x10, 0x11]);
     std::fs::write(&source, fixture::mkv_with_audio(4, Some(&audio_frame))).unwrap();
+    let metadata = assert_cmd::Command::cargo_bin("chroma-engine")
+        .unwrap()
+        .arg("eac3-joc-metadata")
+        .arg(&source)
+        .assert()
+        .success();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&metadata.get_output().stdout).unwrap(),
+        serde_json::json!({"a0": 16}),
+    );
     let output = dir.path().join("split");
     let init = output.join("init.mp4");
     let run_window = |start, count, include_init| {

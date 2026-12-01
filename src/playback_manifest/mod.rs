@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -214,6 +214,53 @@ pub(crate) fn build_file_matroska_streaming_manifest(
     options: MatroskaManifestOptions,
 ) -> anyhow::Result<NativePlaybackManifest> {
     build_file_matroska_manifest_mode(source, source_path, options, true)
+}
+
+/// Refresh E-AC-3 configuration without rebuilding any playback chunk plan.
+pub(crate) fn read_eac3_joc_metadata(
+    source: &crate::source::MediaSource,
+) -> anyhow::Result<BTreeMap<String, Option<u8>>> {
+    let tracks = match crate::container::sniff_container(source.as_ref()) {
+        crate::container::ContainerKind::Mp4 | crate::container::ContainerKind::Mov => {
+            let metadata = parse_basic_metadata(source.as_ref());
+            mp4_audio_track_ids(&metadata.tracks)
+                .into_iter()
+                .filter_map(|id| {
+                    let track = mp4_track_by_semantic_id(&metadata.tracks, &id)?;
+                    (track.codec == "eac3").then(|| {
+                        let complexity = parse_codec_config(source.as_ref(), Some(&id))
+                            .as_ref()
+                            .and_then(mp4_joc_complexity);
+                        (id, complexity)
+                    })
+                })
+                .collect()
+        }
+        crate::container::ContainerKind::Matroska | crate::container::ContainerKind::Webm => {
+            let metadata = parse_matroska_basic_metadata(source.as_ref());
+            let ids = matroska_audio_tracks(&metadata.tracks)
+                .into_iter()
+                .filter_map(|(id, track)| (track.codec == "eac3").then_some(id))
+                .collect::<Vec<_>>();
+            let selected = ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let values = source.matroska_index()?.eac3_joc_complexities(
+                source,
+                &selected,
+                metadata.duration_ms.unwrap_or(30_000).min(30_000),
+            )?;
+            ids.into_iter().zip(values).collect()
+        }
+        _ => anyhow::bail!("unsupported source container for E-AC-3 metadata"),
+    };
+    source.validate_current()?;
+    Ok(tracks)
+}
+
+fn mp4_joc_complexity(config: &crate::container::mp4::Mp4CodecConfig) -> Option<u8> {
+    if config.config_box.as_deref()? != "dec3" {
+        return None;
+    }
+    crate::codec::ac3::eac3_joc_complexity(&hex_bytes(config.description_hex.as_deref()?)?)
 }
 
 fn build_file_matroska_manifest_mode(
@@ -439,6 +486,7 @@ fn next_semantic_track_id(prefix: &str, counter: &mut u32) -> String {
 
 fn manifest_track(bytes: &[u8], track_id: &str, target_ms: u64) -> Option<ManifestTrack> {
     let config = parse_codec_config(bytes, Some(track_id))?;
+    let eac3_joc_complexity = mp4_joc_complexity(&config);
     let (plan, peak_bitrate_bps) =
         parse_chunk_plan_with_peak_bitrate(bytes, Some(track_id), target_ms)?;
     let metadata = parse_basic_metadata(bytes);
@@ -485,12 +533,7 @@ fn manifest_track(bytes: &[u8], track_id: &str, target_ms: u64) -> Option<Manife
         title: track_meta.and_then(|track| track.title.clone()),
         channels: track_meta.and_then(|track| track.channels),
         sample_rate: track_meta.and_then(|track| track.sample_rate),
-        eac3_joc_complexity: config
-            .config_box
-            .as_deref()
-            .filter(|name| *name == "dec3")
-            .and_then(|_| hex_bytes(config.description_hex.as_deref()?))
-            .and_then(|payload| crate::codec::ac3::eac3_joc_complexity(&payload)),
+        eac3_joc_complexity,
         default: track_meta.map(|track| track.default).unwrap_or(false),
         forced: track_meta.map(|track| track.forced).unwrap_or(false),
         config_box: config.config_box,

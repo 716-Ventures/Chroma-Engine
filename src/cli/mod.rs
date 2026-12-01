@@ -102,6 +102,8 @@ enum Command {
         #[arg(long)]
         track: Option<String>,
     },
+    /// Read E-AC-3 JOC metadata without rebuilding playback indexes.
+    Eac3JocMetadata { file: PathBuf },
     /// Emit a Chroma-native playback manifest for a source.
     Manifest {
         file: PathBuf,
@@ -595,6 +597,11 @@ pub fn run() -> Result<()> {
             let config = parse_mp4_codec_config(bytes.as_ref(), track.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("no matching MP4 codec config found"))?;
             println!("{}", serde_json::to_string_pretty(&config)?);
+        }
+        Command::Eac3JocMetadata { file } => {
+            let source = MappedMediaFile::open_packet_copy(&file)?;
+            let tracks = crate::playback_manifest::read_eac3_joc_metadata(&source)?;
+            println!("{}", serde_json::to_string(&tracks)?);
         }
         Command::Manifest {
             file,
