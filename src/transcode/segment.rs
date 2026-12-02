@@ -375,7 +375,7 @@ impl NativeFmp4TranscodeSession {
         Ok(())
     }
 
-    fn render(&self, index: u32) -> Result<TranscodedSegment> {
+    fn render(&self, index: u32, include_init: bool) -> Result<TranscodedSegment> {
         self.control.check()?;
         self.segment_requests.fetch_add(1, Ordering::Relaxed);
         self.source.validate_current()?;
@@ -397,7 +397,7 @@ impl NativeFmp4TranscodeSession {
         }
         let mut result = transcode_prepared_segment(
             &self.source,
-            index,
+            (index, include_init),
             &self.options,
             &self.prepared,
             codec_pipeline.as_mut(),
@@ -457,7 +457,7 @@ impl NativeFmp4TranscodeSession {
             }
             result = transcode_prepared_segment(
                 &self.source,
-                index,
+                (index, include_init),
                 &self.options,
                 &self.prepared,
                 codec_pipeline.as_mut(),
@@ -485,7 +485,7 @@ impl NativeFmp4TranscodeSession {
     /// Writes a native fMP4 init segment, deriving encoder configuration from segment zero.
     pub fn write_init(&self, output: &Path) -> Result<NativeFmp4TranscodeInitOutput> {
         self.validate_output_cache(output)?;
-        let segment = self.render(0)?;
+        let segment = self.render(0, true)?;
         self.source.validate_current()?;
         let _timer = StageTimer::new(&self.metrics.publish);
         publish_bytes(output, &segment.init_segment)?;
@@ -506,7 +506,7 @@ impl NativeFmp4TranscodeSession {
         index: u32,
     ) -> Result<NativeFmp4TranscodeSegmentOutput> {
         self.validate_output_cache(output)?;
-        let segment = self.render(index)?;
+        let segment = self.render(index, false)?;
         self.source.validate_current()?;
         let _timer = StageTimer::new(&self.metrics.publish);
         segment.media_segment.publish(output)?;
@@ -570,7 +570,7 @@ impl NativeFmp4TranscodeSession {
                 let index = start_index
                     .checked_add(offset)
                     .context("segment index overflow")?;
-                let segment = self.render(index)?;
+                let segment = self.render(index, init_output.is_some() && offset == 0)?;
                 self.source.validate_current()?;
                 let _timer = StageTimer::new(&self.metrics.publish);
                 let audio = segment
@@ -631,7 +631,7 @@ impl NativeFmp4TranscodeSession {
         for output in [init_output, segment_output] {
             self.validate_output_cache(output)?;
         }
-        let segment = self.render(index)?;
+        let segment = self.render(index, true)?;
         self.source.validate_current()?;
         let _timer = StageTimer::new(&self.metrics.publish);
         publish_bytes(init_output, &segment.init_segment)?;
@@ -1260,7 +1260,7 @@ impl From<&Mp4Track> for PreparedAudioTrack {
 
 fn transcode_prepared_segment(
     source: &MappedMediaFile,
-    index: u32,
+    (index, include_init): (u32, bool),
     options: &NativeFmp4TranscodeOptions,
     prepared: &PreparedTranscode,
     codec_pipeline: Option<&mut NativeVideoCodecPipeline>,
@@ -1429,7 +1429,9 @@ fn transcode_prepared_segment(
     } else {
         &tracks[..]
     };
-    let init = if streaming_audio {
+    let init = if !include_init {
+        Vec::new()
+    } else if streaming_audio {
         let duration = prepared
             .video_chunks
             .chunks
@@ -1465,7 +1467,11 @@ fn transcode_prepared_segment(
             video.len().saturating_add(audio.len()),
             limit,
         )?;
-        let init = init_segment(&tracks[1..])?;
+        let init = if include_init {
+            init_segment(&tracks[1..])?
+        } else {
+            Vec::new()
+        };
         (video, Some(SeparateAudioSegment { init, media: audio }))
     } else {
         (
