@@ -141,6 +141,7 @@ pub struct Mp4TrackPacketIndex {
     pub kind: Mp4TrackKind,
     pub timescale: TimeScale,
     pub packets: Vec<PacketRef>,
+    pub(crate) initial_edit: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -279,7 +280,8 @@ pub fn parse_packet_index(bytes: &[u8]) -> Mp4PacketIndex {
                 Mp4TrackKind::Subtitle => next_track_id("s", &mut subtitle_index),
                 Mp4TrackKind::Unknown => next_track_id("x", &mut unknown_index),
             };
-            if let Some(track) = parse_trak_packet_index(trak.payload, track_index, kind, track_id)
+            if let Some(track) =
+                parse_trak_packet_index(trak.payload, track_index, kind, track_id, atom.payload)
             {
                 tracks.push(track);
             }
@@ -319,7 +321,13 @@ pub fn parse_packet_track(
                 .map(|requested| requested == track_id)
                 .unwrap_or(kind == Mp4TrackKind::Video);
             if should_parse {
-                return parse_trak_packet_index(trak.payload, absolute_track_index, kind, track_id);
+                return parse_trak_packet_index(
+                    trak.payload,
+                    absolute_track_index,
+                    kind,
+                    track_id,
+                    atom.payload,
+                );
             }
             absolute_track_index += 1;
         }
@@ -634,6 +642,7 @@ fn parse_trak_packet_index(
     track_index: u32,
     kind: Mp4TrackKind,
     track_id: String,
+    movie: &[u8],
 ) -> Option<Mp4TrackPacketIndex> {
     let (scale, table) = parse_trak_sample_table(payload)?;
     let packets = table.into_packets(scale);
@@ -644,7 +653,36 @@ fn parse_trak_packet_index(
         kind,
         timescale: scale,
         packets,
+        initial_edit: single_track_edit(payload, movie),
     })
+}
+
+/// Preserve a single unit-rate source edit when remuxing.
+fn single_track_edit(track: &[u8], movie: &[u8]) -> Option<(u64, u64)> {
+    let edit = find_atom(find_atom(track, b"edts")?, b"elst")?;
+    if read_u32(edit.get(4..8)?)? != 1 {
+        return None;
+    }
+    let (duration, media_time, rate) = match *edit.first()? {
+        0 => (
+            u64::from(read_u32(edit.get(8..12)?)?),
+            u64::try_from(read_i32(edit.get(12..16)?)?).ok()?,
+            read_u32(edit.get(16..20)?)?,
+        ),
+        1 => (
+            read_u64(edit.get(8..16)?)?,
+            u64::try_from(i64::from_be_bytes(edit.get(16..24)?.try_into().ok()?)).ok()?,
+            read_u32(edit.get(24..28)?)?,
+        ),
+        _ => return None,
+    };
+    if rate != 0x0001_0000 || media_time == 0 {
+        return None;
+    }
+    let header = find_atom(movie, b"mvhd")?;
+    let offset = if *header.first()? == 1 { 20 } else { 12 };
+    let duration_ms = duration_to_ms(duration, read_u32(header.get(offset..offset + 4)?)?)?;
+    (duration_ms > 0).then_some((media_time, duration_ms))
 }
 
 fn parse_trak_sample_table(payload: &[u8]) -> Option<(TimeScale, SampleTable)> {
@@ -2119,6 +2157,34 @@ mod tests {
 
         assert!(parse_stts(&stts, 8, limits).is_none());
         assert!(parse_ctts(&ctts, 8, limits).is_none());
+    }
+
+    #[test]
+    fn single_track_edit_preserves_source_media_origin_and_visible_duration() {
+        let mut header = [0; 20];
+        header[12..16].copy_from_slice(&90_000_u32.to_be_bytes());
+        let movie = atom(b"mvhd", &header);
+        let mut edit = full_box_payload(&[
+            &1_u32.to_be_bytes(),
+            &900_000_u32.to_be_bytes(),
+            &256_i32.to_be_bytes(),
+            &0x0001_0000_u32.to_be_bytes(),
+        ]);
+        let track = atom(b"edts", &atom(b"elst", &edit));
+        assert_eq!(single_track_edit(&track, &movie), Some((256, 10_000)));
+        edit[12..16].copy_from_slice(&(-1_i32).to_be_bytes());
+        let empty_edit = atom(b"edts", &atom(b"elst", &edit));
+        assert_eq!(single_track_edit(&empty_edit, &movie), None);
+
+        let mut version_one = full_box_payload(&[
+            &1_u32.to_be_bytes(),
+            &900_000_u64.to_be_bytes(),
+            &9_000_i64.to_be_bytes(),
+            &0x0001_0000_u32.to_be_bytes(),
+        ]);
+        version_one[0] = 1;
+        let track = atom(b"edts", &atom(b"elst", &version_one));
+        assert_eq!(single_track_edit(&track, &movie), Some((9_000, 10_000)));
     }
 
     #[test]

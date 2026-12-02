@@ -94,7 +94,16 @@ impl VideoToolboxH264EncoderSession {
                 reason: "bitrate must be greater than zero".to_string(),
             });
         }
-        platform_new_h264_encoder_session(format, bitrate)
+        platform_new_h264_encoder_session(format, bitrate, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_bt709(
+        format: RawVideoFormat,
+        bitrate: u32,
+    ) -> Result<Self, VideoEncodeError> {
+        validate_raw_video_format(format)?;
+        platform_new_h264_encoder_session(format, bitrate, true)
     }
 
     /// Encodes one ordered frame batch without recreating the native session.
@@ -123,6 +132,7 @@ pub struct CpuH264EncoderSession {
     decoder_config: Option<Vec<u8>>,
     encoder: openh264::encoder::Encoder,
     yuv: Option<openh264::formats::YUVBuffer>,
+    bt709_planes: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for CpuH264EncoderSession {
@@ -182,6 +192,7 @@ impl CpuH264EncoderSession {
             decoder_config: None,
             encoder,
             yuv: None,
+            bt709_planes: None,
         })
     }
 
@@ -196,22 +207,22 @@ impl CpuH264EncoderSession {
             if frame.keyframe && self.encoded_frames > 0 {
                 self.encoder.force_intra_frame();
             }
-            let bgra = openh264::formats::BgraSliceU8::new(
-                frame.bytes,
-                (self.format.width as usize, self.format.height as usize),
-            );
-            let yuv = self.yuv.get_or_insert_with(|| {
-                openh264::formats::YUVBuffer::new(
-                    self.format.width as usize,
-                    self.format.height as usize,
-                )
-            });
-            yuv.read_bgra8(bgra);
             let timestamp = openh264_timestamp(frame.pts);
-            let bitstream = self.encoder.encode_at(yuv, timestamp).map_err(|error| {
-                VideoEncodeError::BackendFailed {
-                    reason: format!("OpenH264 frame encode failed: {error}"),
-                }
+            let width = self.format.width as usize;
+            let height = self.format.height as usize;
+            let result = if let Some(planes) = &mut self.bt709_planes {
+                let yuv = super::yuv::bt709_yuv420(frame.bytes, width, height, planes);
+                self.encoder.encode_at(&yuv, timestamp)
+            } else {
+                let bgra = openh264::formats::BgraSliceU8::new(frame.bytes, (width, height));
+                let yuv = self
+                    .yuv
+                    .get_or_insert_with(|| openh264::formats::YUVBuffer::new(width, height));
+                yuv.read_bgra8(bgra);
+                self.encoder.encode_at(yuv, timestamp)
+            };
+            let bitstream = result.map_err(|error| VideoEncodeError::BackendFailed {
+                reason: format!("OpenH264 frame encode failed: {error}"),
             })?;
             let access_unit = copy_openh264_access_unit(&bitstream)?;
             if !access_unit.parameter_sets.is_empty() {
@@ -307,11 +318,29 @@ impl H264EncoderSession {
         Self::new_software(format, bitrate, policy, preserve_frames)
     }
 
+    pub(crate) fn new_sdr_software(
+        format: RawVideoFormat,
+        bitrate: u32,
+        policy: &crate::ResourcePolicy,
+    ) -> Result<Self, VideoEncodeError> {
+        Self::new_software_with_matrix(format, bitrate, policy, true, true)
+    }
+
     pub(crate) fn new_software(
         format: RawVideoFormat,
         bitrate: u32,
         policy: &crate::ResourcePolicy,
         preserve_frames: bool,
+    ) -> Result<Self, VideoEncodeError> {
+        Self::new_software_with_matrix(format, bitrate, policy, preserve_frames, false)
+    }
+
+    fn new_software_with_matrix(
+        format: RawVideoFormat,
+        bitrate: u32,
+        policy: &crate::ResourcePolicy,
+        preserve_frames: bool,
+        bt709: bool,
     ) -> Result<Self, VideoEncodeError> {
         if !policy.allow_software_video {
             return Err(VideoEncodeError::BackendFailed { reason: "hardware encoder unavailable and resource policy forbids software video fallback".into() });
@@ -322,7 +351,10 @@ impl H264EncoderSession {
             policy.codec_threads,
             preserve_frames,
         )
-        .map(|session| Self::Cpu(Box::new(session)))
+        .map(|mut session| {
+            session.bt709_planes = bt709.then(Vec::new);
+            Self::Cpu(Box::new(session))
+        })
     }
 
     /// Encodes one ordered frame batch using the selected retained backend.
@@ -846,6 +878,7 @@ fn platform_encode_h264_videotoolbox_bgra_frame(
 fn platform_new_h264_encoder_session(
     format: RawVideoFormat,
     bitrate: u32,
+    bt709: bool,
 ) -> Result<VideoToolboxH264EncoderSession, VideoEncodeError> {
     let session = new_compression_session(
         format,
@@ -855,6 +888,26 @@ fn platform_new_h264_encoder_session(
     #[allow(unsafe_code)]
     // SAFETY: These framework constants are immutable process-lifetime CFStrings.
     unsafe {
+        if bt709 {
+            use objc2_core_video as cv;
+            use objc2_video_toolbox as vt;
+            for (key, value) in [
+                (
+                    vt::kVTCompressionPropertyKey_ColorPrimaries,
+                    cv::kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    vt::kVTCompressionPropertyKey_TransferFunction,
+                    cv::kCVImageBufferTransferFunction_ITU_R_709_2,
+                ),
+                (
+                    vt::kVTCompressionPropertyKey_YCbCrMatrix,
+                    cv::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ),
+            ] {
+                set_vt_property(&session, key, value.as_ref())?;
+            }
+        }
         set_vt_property_bool(
             &session,
             objc2_video_toolbox::kVTCompressionPropertyKey_RealTime,
@@ -1112,6 +1165,7 @@ fn platform_encode_h264_frames(
 fn platform_new_h264_encoder_session(
     _format: RawVideoFormat,
     _bitrate: u32,
+    _bt709: bool,
 ) -> Result<VideoToolboxH264EncoderSession, VideoEncodeError> {
     Err(VideoEncodeError::BackendUnavailable {
         reason: "VideoToolbox H.264 encode is only available on macOS".to_string(),

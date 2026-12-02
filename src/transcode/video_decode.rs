@@ -167,6 +167,17 @@ impl VideoToolboxBgraDecoderSession {
         platform_new_videotoolbox_bgra_decoder(codec, output_format, decoder_config)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_tone_mapped(
+        output_format: RawVideoFormat,
+        decoder_config: &[u8],
+    ) -> Result<Self, VideoDecodeError> {
+        validate_decoded_video_format(output_format)?;
+        let decoder = Self::new(VideoCodec::Hevc, output_format, decoder_config)?;
+        set_sdr_pixel_transfer(&decoder.session)?;
+        Ok(decoder)
+    }
+
     /// Decodes one packet batch without recreating the native session.
     pub fn decode(
         &mut self,
@@ -205,6 +216,7 @@ pub struct CpuHevcBgraDecoderSession {
     nalu_length_size: u8,
     pending_timing: Vec<CpuDecodeTiming>,
     decoder: rust_h265::Decoder,
+    tone_mapper: Option<super::yuv::HdrToneMapper>,
 }
 
 /// Retained cross-platform dav1d AV1 decoder that emits tightly packed BGRA frames.
@@ -414,7 +426,27 @@ impl CpuHevcBgraDecoderSession {
             nalu_length_size: config.nalu_length_size,
             pending_timing: Vec::new(),
             decoder,
+            tone_mapper: None,
         })
+    }
+
+    pub(crate) fn new_tone_mapped(
+        output_format: RawVideoFormat,
+        decoder_config: &[u8],
+    ) -> Result<Self, VideoDecodeError> {
+        let color = crate::codec::hevc::color_description(decoder_config)
+            .filter(|color| {
+                color.primaries == 9 && color.matrix == 9 && matches!(color.transfer, 16 | 18)
+            })
+            .ok_or_else(|| VideoDecodeError::InvalidDecoderConfig {
+                reason: "Portable tone mapping requires a BT.2020 PQ or HLG HEVC base layer".into(),
+            })?;
+        let mut decoder = Self::new(output_format, decoder_config)?;
+        decoder.tone_mapper = Some(super::yuv::HdrToneMapper::new(
+            color.transfer,
+            color.full_range,
+        ));
+        Ok(decoder)
     }
 
     /// Decodes one ordered HEVC packet batch without recreating the software decoder.
@@ -449,13 +481,23 @@ impl CpuHevcBgraDecoderSession {
             );
             for decoded in feed_hevc_nals(&mut self.decoder, &annex_b)? {
                 let timing = take_cpu_decode_timing(&mut self.pending_timing, "HEVC")?;
-                output_frames.push(copy_hevc_bgra_frame(decoded, self.output_format, timing)?);
+                output_frames.push(copy_hevc_bgra_frame(
+                    decoded,
+                    self.output_format,
+                    timing,
+                    self.tone_mapper.as_ref(),
+                )?);
             }
         }
         if input.end_of_stream {
             if let Some(decoded) = self.decoder.flush() {
                 let timing = take_cpu_decode_timing(&mut self.pending_timing, "HEVC")?;
-                output_frames.push(copy_hevc_bgra_frame(decoded, self.output_format, timing)?);
+                output_frames.push(copy_hevc_bgra_frame(
+                    decoded,
+                    self.output_format,
+                    timing,
+                    self.tone_mapper.as_ref(),
+                )?);
             }
             if !self.pending_timing.is_empty() {
                 return Err(VideoDecodeError::BackendFailed {
@@ -986,6 +1028,7 @@ fn copy_hevc_bgra_frame(
     decoded: rust_h265::Frame,
     format: RawVideoFormat,
     timing: CpuDecodeTiming,
+    tone_mapper: Option<&super::yuv::HdrToneMapper>,
 ) -> Result<DecodedVideoFrame, VideoDecodeError> {
     if (decoded.width, decoded.height) != (format.width, format.height) {
         return Err(VideoDecodeError::InvalidOutputFormat {
@@ -1025,14 +1068,45 @@ fn copy_hevc_bgra_frame(
                 reason: "HEVC decoded BGRA byte count overflowed".to_string(),
             })?;
     let mut pixels = vec![0_u8; byte_count];
-    for row in 0..height {
-        for column in 0..width {
-            let y = hevc_pixel_to_u8(&decoded.y, row * width + column, decoded.bit_depth)?;
-            let chroma_index = (row / 2) * chroma_width + column / 2;
-            let u = hevc_pixel_to_u8(&decoded.u, chroma_index, decoded.bit_depth)?;
-            let v = hevc_pixel_to_u8(&decoded.v, chroma_index, decoded.bit_depth)?;
-            let offset = (row * width + column) * 4;
-            pixels[offset..offset + 4].copy_from_slice(&limited_yuv_to_bgra(y, u, v));
+    if let Some(mapper) = tone_mapper {
+        let (
+            rust_h265::PixelData::U16(y),
+            rust_h265::PixelData::U16(u),
+            rust_h265::PixelData::U16(v),
+        ) = (&decoded.y, &decoded.u, &decoded.v)
+        else {
+            return Err(VideoDecodeError::InvalidOutputFormat {
+                reason: "HDR tone mapping requires high-bit-depth video planes".into(),
+            });
+        };
+        if !(10..=16).contains(&decoded.bit_depth) {
+            return Err(VideoDecodeError::InvalidOutputFormat {
+                reason: "HDR tone mapping requires 10-bit or deeper video".into(),
+            });
+        }
+        for (row, luma) in y.chunks_exact(width).enumerate() {
+            let chroma = (row / 2) * chroma_width;
+            for (column, &luma) in luma.iter().enumerate() {
+                let i = chroma + column / 2;
+                let offset = (row * width + column) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&mapper.pixel(
+                    luma,
+                    u[i],
+                    v[i],
+                    decoded.bit_depth,
+                ));
+            }
+        }
+    } else {
+        for row in 0..height {
+            for column in 0..width {
+                let y = hevc_pixel_to_u8(&decoded.y, row * width + column, decoded.bit_depth)?;
+                let chroma_index = (row / 2) * chroma_width + column / 2;
+                let u = hevc_pixel_to_u8(&decoded.u, chroma_index, decoded.bit_depth)?;
+                let v = hevc_pixel_to_u8(&decoded.v, chroma_index, decoded.bit_depth)?;
+                let offset = (row * width + column) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&limited_yuv_to_bgra(y, u, v));
+            }
         }
     }
     Ok(DecodedVideoFrame {
@@ -1616,6 +1690,46 @@ fn new_decompression_session(
     #[allow(unsafe_code)]
     // SAFETY: VideoToolbox returned this pointer at +1 under the Create rule.
     Ok(unsafe { objc2_core_foundation::CFRetained::from_raw(raw) })
+}
+
+#[cfg(target_os = "macos")]
+fn set_sdr_pixel_transfer(
+    session: &objc2_video_toolbox::VTDecompressionSession,
+) -> Result<(), VideoDecodeError> {
+    use objc2_core_foundation::{CFDictionary, CFString};
+    use objc2_core_video as cv;
+    use objc2_video_toolbox as vt;
+
+    #[allow(unsafe_code)]
+    // SAFETY: The keys and values are immutable framework strings. A
+    // VTDecompressionSession is a concrete VTSession, and the dictionary is
+    // retained through the property call.
+    let status = unsafe {
+        let properties = CFDictionary::<CFString, CFString>::from_slices(
+            &[
+                vt::kVTPixelTransferPropertyKey_DestinationColorPrimaries,
+                vt::kVTPixelTransferPropertyKey_DestinationTransferFunction,
+                vt::kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+            ],
+            &[
+                cv::kCVImageBufferColorPrimaries_ITU_R_709_2,
+                cv::kCVImageBufferTransferFunction_ITU_R_709_2,
+                cv::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            ],
+        );
+        let session = &*(std::ptr::from_ref(session).cast::<vt::VTSession>());
+        vt::VTSessionSetProperty(
+            session,
+            vt::kVTDecompressionPropertyKey_PixelTransferProperties,
+            Some(properties.as_ref()),
+        )
+    };
+    if status != 0 {
+        return Err(VideoDecodeError::BackendFailed {
+            reason: format!("VideoToolbox could not configure HDR-to-SDR tone mapping ({status})"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2818,6 +2932,7 @@ mod tests {
                 duration: TimeDelta { units: 1, scale },
                 keyframe: true,
             },
+            None,
         )
         .expect("convert Main10 frame");
 

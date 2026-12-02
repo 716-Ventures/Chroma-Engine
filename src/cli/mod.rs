@@ -454,6 +454,7 @@ enum Command {
 enum NativeFmp4VideoModeArg {
     Copy,
     H264,
+    H264Sdr,
 }
 
 impl From<NativeFmp4VideoModeArg> for NativeFmp4VideoMode {
@@ -461,6 +462,7 @@ impl From<NativeFmp4VideoModeArg> for NativeFmp4VideoMode {
         match value {
             NativeFmp4VideoModeArg::Copy => NativeFmp4VideoMode::Copy,
             NativeFmp4VideoModeArg::H264 => NativeFmp4VideoMode::H264,
+            NativeFmp4VideoModeArg::H264Sdr => NativeFmp4VideoMode::H264Sdr,
         }
     }
 }

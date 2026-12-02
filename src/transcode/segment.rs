@@ -30,7 +30,6 @@ use crate::{
     fmp4::{
         Fmp4SampleEntry, Fmp4Track, Fmp4TrackKind, fragment_track_from_chunk_samples,
         fragment_track_from_encoded_audio_frames, fragment_track_from_encoded_video_frames,
-        init_segment,
     },
     output::publish_bytes,
     packet::{
@@ -88,6 +87,14 @@ pub enum NativeFmp4VideoMode {
     Copy,
     /// Decode source video and encode browser-oriented H.264.
     H264,
+    /// Convert compatible HDR HEVC to BT.709 SDR H.264 using VideoToolbox.
+    H264Sdr,
+}
+
+impl NativeFmp4VideoMode {
+    fn encodes_video(self) -> bool {
+        self != Self::Copy
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,11 +298,13 @@ impl NativeFmp4TranscodeSession {
         control.check()?;
         let codec_pipeline = match options.video_mode {
             NativeFmp4VideoMode::Copy => None,
-            NativeFmp4VideoMode::H264 => Some(NativeVideoCodecPipeline::new_with_policy(
-                &prepared,
-                &options,
-                source.policy().clone(),
-            )?),
+            NativeFmp4VideoMode::H264 | NativeFmp4VideoMode::H264Sdr => {
+                Some(NativeVideoCodecPipeline::new_with_policy(
+                    &prepared,
+                    &options,
+                    source.policy().clone(),
+                )?)
+            }
         };
         drop(timer);
         Ok(Self {
@@ -381,7 +390,7 @@ impl NativeFmp4TranscodeSession {
         self.source.validate_current()?;
         self.source_validations.fetch_add(1, Ordering::Relaxed);
         let mut codec_pipeline = self.codec_pipeline.borrow_mut();
-        if self.options.video_mode == NativeFmp4VideoMode::H264 && codec_pipeline.is_none() {
+        if self.options.video_mode.encodes_video() && codec_pipeline.is_none() {
             bail!("video pipeline is closed after failed recovery; reopen the session");
         }
         let mut audio_pipeline = self.audio_pipeline.borrow_mut();
@@ -698,9 +707,7 @@ impl NativeFmp4TranscodeOptions {
         {
             bail!("native H.264 output limits must be within 3840x2160 and at least 2 pixels");
         }
-        if self.video_mode == NativeFmp4VideoMode::H264
-            && !(1..=100_000_000).contains(&self.video_bitrate)
-        {
+        if self.video_mode.encodes_video() && !(1..=100_000_000).contains(&self.video_bitrate) {
             bail!("native H.264 video bitrate must be between 1 and 100000000 bits per second");
         }
         Ok(())
@@ -812,6 +819,7 @@ struct PreparedTranscode {
     video_chunks: ChunkPlan,
     source_index: PreparedSourceIndex,
     separate_audio: bool,
+    copy_edits: Vec<(u32, u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -922,7 +930,18 @@ impl NativeVideoCodecPipeline {
         policy: crate::ResourcePolicy,
         software_only: bool,
     ) -> Result<Self> {
-        if prepared.video_track.hdr {
+        let tone_map = options.video_mode == NativeFmp4VideoMode::H264Sdr;
+        if tone_map
+            && (!prepared.video_track.hdr
+                || prepared.video_codec != VideoCodec::Hevc
+                || prepared.video_track.dolby_vision_config.as_ref().is_some_and(|config| {
+                    !matches!((config.get(2), config.get(4)), (Some(profile), Some(compatibility))
+                        if profile >> 1 == 8 && matches!(compatibility >> 4, 1 | 4))
+                }))
+        {
+            bail!("HDR-to-SDR requires HDR10, HLG or Dolby Vision with a compatible HDR base layer");
+        }
+        if prepared.video_track.hdr && !tone_map {
             bail!(
                 "HDR-to-SDR video transcode requires tone mapping; select compatible HDR video copy"
             );
@@ -952,7 +971,46 @@ impl NativeVideoCodecPipeline {
             estimate,
             policy.session_memory_bytes,
         )?;
-        let (decoder, decoder_output_format) = if software_only {
+        let (decoder, decoder_output_format, encoder) = if tone_map {
+            let portable = || -> Result<_> {
+                let decoder = super::video_decode::CpuHevcBgraDecoderSession::new_tone_mapped(
+                    decode_format,
+                    &prepared.decoder_config,
+                )?;
+                let encoder =
+                    H264EncoderSession::new_sdr_software(encode_format, video_bitrate, &policy)?;
+                Ok((
+                    BgraDecoderSession::CpuHevc(Box::new(decoder)),
+                    decode_format,
+                    encoder,
+                ))
+            };
+            #[cfg(target_os = "macos")]
+            let codecs = if software_only {
+                portable()?
+            } else {
+                let native = || -> Result<_> {
+                    let decoder =
+                        super::video_decode::VideoToolboxBgraDecoderSession::new_tone_mapped(
+                            encode_format,
+                            &prepared.decoder_config,
+                        )?;
+                    let encoder = super::video_encode::VideoToolboxH264EncoderSession::new_bt709(
+                        encode_format,
+                        video_bitrate,
+                    )?;
+                    Ok((
+                        BgraDecoderSession::VideoToolbox(decoder),
+                        encode_format,
+                        H264EncoderSession::VideoToolbox(encoder),
+                    ))
+                };
+                native().or_else(|_| portable())?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let codecs = portable()?;
+            codecs
+        } else if software_only {
             (
                 BgraDecoderSession::new_software(
                     prepared.video_codec,
@@ -961,33 +1019,32 @@ impl NativeVideoCodecPipeline {
                     &policy,
                 )?,
                 decode_format,
-            )
-        } else {
-            BgraDecoderSession::new_scaled_with_policy(
-                prepared.video_codec,
-                decode_format,
-                encode_format,
-                &prepared.decoder_config,
-                &policy,
-            )?
-        };
-        Ok(Self {
-            software_only,
-            encoder: if software_only {
                 H264EncoderSession::new_software(
                     encode_format,
                     video_bitrate,
                     &policy,
                     options.preserve_frames,
-                )?
-            } else {
-                H264EncoderSession::new_with_policy(
-                    encode_format,
-                    video_bitrate,
-                    &policy,
-                    options.preserve_frames,
-                )?
-            },
+                )?,
+            )
+        } else {
+            let (decoder, format) = BgraDecoderSession::new_scaled_with_policy(
+                prepared.video_codec,
+                decode_format,
+                encode_format,
+                &prepared.decoder_config,
+                &policy,
+            )?;
+            let encoder = H264EncoderSession::new_with_policy(
+                encode_format,
+                video_bitrate,
+                &policy,
+                options.preserve_frames,
+            )?;
+            (decoder, format, encoder)
+        };
+        Ok(Self {
+            software_only,
+            encoder,
             policy,
             decoder,
             encode_format,
@@ -1084,6 +1141,7 @@ fn prepare_matroska_transcode(
         video_chunks,
         source_index: PreparedSourceIndex::Matroska,
         separate_audio: false,
+        copy_edits: Vec::new(),
     })
 }
 
@@ -1143,6 +1201,21 @@ fn prepare_mp4_transcode(
                 .ok_or_else(|| anyhow::anyhow!("missing or oversized source HEVC sample entry"))?,
         );
     }
+    let copy_edits = if options.video_mode == NativeFmp4VideoMode::Copy
+        && matches!(
+            audio_track.codec.as_str(),
+            "aac" | "ac3" | "eac3" | "flac" | "alac"
+        ) {
+        [
+            (VIDEO_TRACK_ID, video_index.initial_edit),
+            (AUDIO_TRACK_ID, audio_index.initial_edit),
+        ]
+        .into_iter()
+        .filter_map(|(id, edit)| edit.map(|(start, duration)| (id, start, duration)))
+        .collect()
+    } else {
+        Vec::new()
+    };
     Ok(PreparedTranscode {
         video_track_id,
         audio_track_id,
@@ -1156,6 +1229,7 @@ fn prepare_mp4_transcode(
             audio_packets: audio_index.packets,
         },
         separate_audio: false,
+        copy_edits,
     })
 }
 
@@ -1445,7 +1519,7 @@ fn transcode_prepared_segment(
             .unwrap_or(0);
         crate::fmp4::init_segment_with_edits(init_tracks, &[(AUDIO_TRACK_ID, 1024, duration)])?
     } else {
-        init_segment(init_tracks)?
+        crate::fmp4::init_segment_with_edits(init_tracks, &prepared.copy_edits)?
     };
     let sequence = index.saturating_add(1);
     let limit = source.policy().output_bytes;
@@ -1468,7 +1542,7 @@ fn transcode_prepared_segment(
             limit,
         )?;
         let init = if include_init {
-            init_segment(&tracks[1..])?
+            crate::fmp4::init_segment_with_edits(&tracks[1..], &prepared.copy_edits)?
         } else {
             Vec::new()
         };
@@ -1797,7 +1871,7 @@ fn native_video_segment(
         NativeFmp4VideoMode::Copy => {
             copy_native_video_segment(track, decoder_config, manifest, payload)
         }
-        NativeFmp4VideoMode::H264 => transcode_h264_video_segment(
+        NativeFmp4VideoMode::H264 | NativeFmp4VideoMode::H264Sdr => transcode_h264_video_segment(
             track,
             codec,
             decoder_config,
@@ -3070,6 +3144,7 @@ mod tests {
 fn failed_pipeline_is_recreated_before_retrying_next_segment() {
     let prepared = PreparedTranscode {
         separate_audio: false,
+        copy_edits: Vec::new(),
         video_track_id: "v0".into(),
         audio_track_id: "a0".into(),
         video_track: PreparedVideoTrack {

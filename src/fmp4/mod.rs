@@ -97,10 +97,10 @@ pub fn init_segment(tracks: &[Fmp4Track]) -> Result<Vec<u8>> {
     init_segment_with_edits(tracks, &[])
 }
 
-/// Track ID, media-time priming in track samples, and valid movie duration in ms.
+/// Track ID, initial media time in track ticks, and visible movie duration in ms.
 pub(crate) fn init_segment_with_edits(
     tracks: &[Fmp4Track],
-    edits: &[(u32, u32, u64)],
+    edits: &[(u32, u64, u64)],
 ) -> Result<Vec<u8>> {
     if tracks.is_empty() {
         bail!("fMP4 init segment requires at least one track");
@@ -646,15 +646,15 @@ fn write_mvhd(out: &mut Vec<u8>) {
     });
 }
 
-fn write_trak(out: &mut Vec<u8>, track: &Fmp4Track, edit: Option<(u32, u64)>) {
+fn write_trak(out: &mut Vec<u8>, track: &Fmp4Track, edit: Option<(u64, u64)>) {
     write_box(out, *b"trak", |out| {
         write_tkhd(out, track);
-        if let Some((priming, duration_ms)) = edit {
+        if let Some((media_time, duration_ms)) = edit {
             write_box(out, *b"edts", |out| {
                 write_full_box(out, *b"elst", 1, 0, |out| {
                     be_u32(out, 1);
                     be_u64(out, duration_ms);
-                    be_u64(out, u64::from(priming));
+                    be_u64(out, media_time);
                     be_u16(out, 1);
                     be_u16(out, 0);
                 });
