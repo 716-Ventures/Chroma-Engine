@@ -947,6 +947,24 @@ pub(crate) fn matroska_hevc_entry(
     })
 }
 
+/// Use an Apple-compatible sample entry for a Profile 7 HDR10 base layer.
+pub(crate) fn matroska_hdr10_base_entry(
+    codec_config: &[u8],
+    width: u16,
+    height: u16,
+) -> Fmp4SampleEntry {
+    let mut entry = Vec::new();
+    write_hevc_sample_entry(&mut entry, width, height, codec_config);
+    Fmp4SampleEntry::SourceHevc {
+        source: Mp4SourceVideoSampleEntry {
+            codec_fourcc: *b"hvc1",
+            payload: entry.split_off(8),
+        },
+        width,
+        height,
+    }
+}
+
 fn write_pasp(out: &mut Vec<u8>, h_spacing: u32, v_spacing: u32) {
     write_box(out, *b"pasp", |out| {
         be_u32(out, h_spacing.max(1));

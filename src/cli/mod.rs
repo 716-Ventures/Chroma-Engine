@@ -104,6 +104,8 @@ enum Command {
     },
     /// Read E-AC-3 JOC metadata without rebuilding playback indexes.
     Eac3JocMetadata { file: PathBuf },
+    /// Prepare a persistent Matroska seek index for the current source revision.
+    MatroskaSeekIndex { file: PathBuf },
     /// Emit a Chroma-native playback manifest for a source.
     Manifest {
         file: PathBuf,
@@ -452,6 +454,7 @@ enum Command {
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum NativeFmp4VideoModeArg {
+    /// Copy video, using the Profile 7 HDR10 base layer for compatible Matroska files.
     Copy,
     H264,
     H264Sdr,
@@ -604,6 +607,11 @@ pub fn run() -> Result<()> {
             let source = MappedMediaFile::open_packet_copy(&file)?;
             let tracks = crate::playback_manifest::read_eac3_joc_metadata(&source)?;
             println!("{}", serde_json::to_string(&tracks)?);
+        }
+        Command::MatroskaSeekIndex { file } => {
+            let source = MappedMediaFile::open_packet_copy(&file)?;
+            let cluster_count = source.matroska_index()?.prepare_seek_index(&source)?;
+            println!("{}", serde_json::json!({"clusters": cluster_count}));
         }
         Command::Manifest {
             file,

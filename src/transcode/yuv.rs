@@ -88,8 +88,8 @@ impl HdrToneMapper {
         let gain = mapped / luminance.max(f32::EPSILON);
         let rgb = [
             gain * (1.660_491 * r - 0.587_641 * g - 0.072_850 * b),
-            gain * (-0.124_550 * r + 1.132_900 * g - 0.008_349 * b),
-            gain * (-0.018_151 * r - 0.100_579 * g + 1.118_730 * b),
+            gain * (-0.124_550 * r + 1.132_9 * g - 0.008_349 * b),
+            gain * (-0.018_151 * r - 0.100_579 * g + 1.118_73 * b),
         ];
         // Pull out-of-gamut colors toward the mapped neutral axis while
         // retaining luminance instead of clipping individual channels.

@@ -1,8 +1,8 @@
 //! Retained audio decode, PCM tail and AAC overlap across contiguous segments.
 use super::*;
 use crate::transcode::{
-    CpuAacEncoderSession, DecodedPcmAudioFrame, DtsAudioDecoderSession, EncodedAudioFrame,
-    OpusAudioDecoderSession, PcmAudioFormat, TrueHdAudioDecoderSession,
+    AudioDecodeError, CpuAacEncoderSession, DecodedPcmAudioFrame, DtsAudioDecoderSession,
+    EncodedAudioFrame, OpusAudioDecoderSession, PcmAudioFormat, TrueHdAudioDecoderSession,
 };
 use std::collections::VecDeque;
 
@@ -57,7 +57,12 @@ impl AudioPipeline {
         let preroll_ms = ((AAC_PREROLL_FRAMES + 2) * AAC_FRAME_SAMPLES * 1000)
             .div_ceil(u64::from(rate))
             .saturating_add(250);
-        let lookahead_ms = (4 * AAC_FRAME_SAMPLES * 1000).div_ceil(u64::from(rate));
+        let lookahead_ms = (4 * AAC_FRAME_SAMPLES * 1000).div_ceil(u64::from(rate))
+            + if self.codec == AudioDecodeCodec::TrueHd {
+                250
+            } else {
+                0
+            };
         (
             start_ms.saturating_sub(preroll_ms),
             end_ms.saturating_add(lookahead_ms),
@@ -149,9 +154,21 @@ impl AudioPipeline {
                 end_of_stream: false,
             };
             let decoded = match &mut self.decoder {
-                Decoder::TrueHd(decoder) => decoder.decode(&batch)?,
-                Decoder::Dts(decoder) => decoder.decode(&batch)?,
-                Decoder::Opus(decoder) => decoder.decode(&batch)?,
+                Decoder::TrueHd(decoder) => decoder.decode(&batch),
+                Decoder::Dts(decoder) => decoder.decode(&batch),
+                Decoder::Opus(decoder) => decoder.decode(&batch),
+            };
+            self.last_offset = chunk
+                .last()
+                .and_then(|packet| packets.get(packet.index as usize))
+                .map(|packet| packet.source_offset);
+            let decoded = match decoded {
+                // A fresh TrueHD extractor may need more bytes to lock onto
+                // a major sync after a seek. It retains the submitted input.
+                Err(AudioDecodeError::NoFrames) if self.codec == AudioDecodeCodec::TrueHd => {
+                    continue;
+                }
+                result => result?,
             };
             if self.format.is_some_and(|format| format != decoded.format) {
                 bail!("audio format changed within retained stream");
@@ -174,10 +191,6 @@ impl AudioPipeline {
                 self.encoder = Some(CpuAacEncoderSession::new(decoded.format, bitrate)?);
             }
             self.pcm.extend(decoded.frames);
-            self.last_offset = chunk
-                .last()
-                .and_then(|packet| packets.get(packet.index as usize))
-                .map(|packet| packet.source_offset);
             let previous_frames = output.len();
             self.feed_pcm(&manifest, eos, &mut output)?;
             output_bytes = output[previous_frames..]

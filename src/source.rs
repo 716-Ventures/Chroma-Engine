@@ -119,6 +119,13 @@ pub(crate) trait PacketSource {
         self.packet_payload(packets, range)
     }
     fn packet_window(&self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+    fn interleaved_audio_payload(
+        &self,
+        packets: &[crate::packet::PacketRef],
+        range: crate::packet::PacketRange,
+    ) -> Result<Vec<u8>> {
+        self.packet_payload(packets, range)
+    }
     fn packet_payload(
         &self,
         packets: &[crate::packet::PacketRef],
@@ -127,6 +134,17 @@ pub(crate) trait PacketSource {
 }
 
 impl PacketSource for MediaSource {
+    fn interleaved_audio_payload(
+        &self,
+        packets: &[crate::packet::PacketRef],
+        range: crate::packet::PacketRange,
+    ) -> Result<Vec<u8>> {
+        let packets = packets
+            .get(range.start as usize..range.end as usize)
+            .context("invalid packet range")?;
+        Ok(self.read_analysis_packets(packets)?)
+    }
+
     fn packet_copy_payload(
         &self,
         packets: &[crate::packet::PacketRef],
@@ -173,7 +191,7 @@ impl PacketSource for Vec<u8> {
 }
 
 /// Immutable identity captured when a media source is opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MediaSourceIdentity {
     len: u64,
     modified: Option<SystemTime>,
@@ -364,6 +382,14 @@ impl MediaSource {
             })
             .as_ref()
             .map_err(|error| anyhow::anyhow!(error.clone()))
+    }
+
+    pub(crate) fn matroska_seek_path(&self) -> Option<PathBuf> {
+        use sha2::{Digest, Sha256};
+        let directory = std::env::var_os("CHROMA_MATROSKA_INDEX_DIR")?;
+        self.identity.modified?;
+        let key = serde_json::to_vec(&(&self.path, &self.identity)).ok()?;
+        Some(PathBuf::from(directory).join(format!("matroska-v3-{:x}.idx", Sha256::digest(key))))
     }
     pub(crate) fn element_at(&self, offset: u64, end: u64) -> Result<probe_reader::Element> {
         self.check_work()?;
@@ -589,9 +615,8 @@ impl MediaSource {
         self.read_packets_mode(packets, false, false)
     }
 
-    /// Background audio analysis traverses long interleaved windows. A bounded
-    /// sequential span avoids a network round trip for each tiny audio chunk.
-    /// Playback keeps the stricter low-amplification packet-copy policy.
+    /// Read small interleaved audio packets for analysis or TrueHD playback.
+    /// Bounded sequential spans avoid a network round trip for each packet.
     pub(crate) fn read_analysis_packets(
         &self,
         packets: &[crate::packet::PacketRef],
@@ -673,6 +698,8 @@ impl MediaSource {
                 let contiguous = gap == 0 && span == payload as u64;
                 let (gap_limit, span_limit, amplification) = if analysis {
                     (256 * 1024, 1024 * 1024, 128)
+                } else if output_copy {
+                    (32 * 1024, 2 * 1024 * 1024, 2)
                 } else {
                     (PACKET_GAP_BYTES, PACKET_COALESCE_BYTES as u64, 2)
                 };

@@ -1416,7 +1416,11 @@ fn transcode_prepared_segment(
         &prepared.video_track_id,
         video_packets,
         video_chunk,
-        options.video_mode == NativeFmp4VideoMode::Copy,
+        if options.video_mode == NativeFmp4VideoMode::Copy {
+            PacketReadMode::Copy
+        } else {
+            PacketReadMode::Normal
+        },
     )?;
     let (audio_manifest, audio_payload) = extract_indexed_time_range(
         source,
@@ -1577,17 +1581,25 @@ fn transcode_prepared_segment(
     })
 }
 
+enum PacketReadMode {
+    Copy,
+    Normal,
+    InterleavedAudio,
+}
+
 fn extract_indexed_chunk(
     bytes: &impl PacketSource,
     track_id: &str,
     packets: &[PacketRef],
     chunk: NativeChunk,
-    output_copy: bool,
+    read_mode: PacketReadMode,
 ) -> Result<(ExtractedChunk, Vec<u8>)> {
-    let payload = if output_copy {
-        bytes.packet_copy_payload(packets, chunk.packet_range)?
-    } else {
-        bytes.packet_payload(packets, chunk.packet_range)?
+    let payload = match read_mode {
+        PacketReadMode::Copy => bytes.packet_copy_payload(packets, chunk.packet_range)?,
+        PacketReadMode::Normal => bytes.packet_payload(packets, chunk.packet_range)?,
+        PacketReadMode::InterleavedAudio => {
+            bytes.interleaved_audio_payload(packets, chunk.packet_range)?
+        }
     };
     let samples = packet_samples_for_range(packets, chunk.packet_range)?;
     Ok((
@@ -1660,7 +1672,12 @@ fn extract_indexed_time_range(
         packet_range: range,
         key_aligned: true,
     };
-    extract_indexed_chunk(bytes, track_id, packets, chunk, false)
+    let read_mode = if codec == "truehd" {
+        PacketReadMode::InterleavedAudio
+    } else {
+        PacketReadMode::Normal
+    };
+    extract_indexed_chunk(bytes, track_id, packets, chunk, read_mode)
 }
 
 fn packet_contains_truehd_major_sync(
@@ -1840,6 +1857,11 @@ fn native_video_sample_entry(
             width: track.width.min(u32::from(u16::MAX)) as u16,
             height: track.height.min(u32::from(u16::MAX)) as u16,
         }),
+        "hevc" if uses_profile7_base_layer(track) => Ok(crate::fmp4::matroska_hdr10_base_entry(
+            &codec_config,
+            track.width.min(u32::from(u16::MAX)) as u16,
+            track.height.min(u32::from(u16::MAX)) as u16,
+        )),
         "hevc" => crate::fmp4::matroska_hevc_entry(
             codec_config,
             track.width.min(u32::from(u16::MAX)) as u16,
@@ -1848,6 +1870,62 @@ fn native_video_sample_entry(
         ),
         other => bail!("selected video track codec {other} is not supported by fMP4 packet-copy"),
     }
+}
+
+fn uses_profile7_base_layer(track: &PreparedVideoTrack) -> bool {
+    track.dolby_vision_config.as_deref().is_some_and(|config| {
+        config.get(2).is_some_and(|byte| byte >> 1 == 7)
+            && config.get(3).is_some_and(|byte| byte & 1 != 0)
+            && config.get(4).is_some_and(|byte| byte >> 4 == 6)
+    })
+}
+
+fn retain_hdr10_samples(
+    samples: &mut [ChunkSample],
+    payload: &mut Vec<u8>,
+    length_size: usize,
+) -> Result<()> {
+    let mut written = 0;
+    for sample in samples {
+        let mut offset = usize::try_from(sample.payload_offset)?;
+        let end = offset
+            .checked_add(sample.byte_count as usize)
+            .filter(|end| *end <= payload.len())
+            .context("invalid Profile 7 HEVC sample range")?;
+        let start = written;
+        let mut has_picture = false;
+        while offset < end {
+            let prefix_end = offset + length_size;
+            let prefix = payload
+                .get(offset..prefix_end)
+                .filter(|_| prefix_end <= end)
+                .context("truncated Profile 7 NAL length")?;
+            let len = prefix
+                .iter()
+                .fold(0usize, |n, byte| (n << 8) | usize::from(*byte));
+            let next = prefix_end
+                .checked_add(len)
+                .filter(|next| len >= 2 && *next <= end)
+                .context("invalid Profile 7 NAL size")?;
+            let kind = (payload[prefix_end] >> 1) & 63;
+            let layer = ((payload[prefix_end] & 1) << 5) | (payload[prefix_end + 1] >> 3);
+            // Dolby RPU and wrapped enhancement data use NAL types 62/63.
+            // Retain the original HEVC base picture and static HDR metadata.
+            if layer == 0 && kind < 62 {
+                has_picture |= kind <= 31;
+                if written != offset {
+                    payload.copy_within(offset..next, written);
+                }
+                written += next - offset;
+            }
+            offset = next;
+        }
+        anyhow::ensure!(has_picture, "Profile 7 sample has no HDR10 base picture");
+        sample.payload_offset = start as u64;
+        sample.byte_count = u32::try_from(written - start)?;
+    }
+    payload.truncate(written);
+    Ok(())
 }
 
 fn video_codec_string(track: &PreparedVideoTrack) -> String {
@@ -1886,9 +1964,19 @@ fn native_video_segment(
 fn copy_native_video_segment(
     track: &PreparedVideoTrack,
     decoder_config: Vec<u8>,
-    manifest: ExtractedChunk,
-    payload: Vec<u8>,
+    mut manifest: ExtractedChunk,
+    mut payload: Vec<u8>,
 ) -> Result<VideoSegment> {
+    if uses_profile7_base_layer(track) {
+        let length_size = decoder_config
+            .get(21)
+            .context("missing Profile 7 HEVC configuration")?;
+        retain_hdr10_samples(
+            &mut manifest.samples,
+            &mut payload,
+            usize::from(length_size & 3) + 1,
+        )?;
+    }
     let timescale = chunk_time_scale(&manifest).units_per_second;
     let sample_entry = native_video_sample_entry(track, decoder_config)?;
     let default_sample_duration = default_sample_duration(&manifest, timescale);
@@ -2538,6 +2626,28 @@ fn rescale_units(units: u64, from: TimeScale, to_units_per_second: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile7_filter_retains_base_pictures_and_rewrites_sample_offsets() {
+        let picture = [0, 3, 38, 1, 0xaa];
+        let rpu = [0, 3, 124, 1, 0xbb];
+        let enhancement = [0, 3, 126, 1, 0xcc];
+        let mut payload = [picture, rpu, enhancement, picture, rpu].concat();
+        let sample = |index, payload_offset, byte_count| ChunkSample {
+            index,
+            payload_offset,
+            byte_count,
+            pts: TimePoint::millis(40 * u64::from(index)),
+            dts: TimePoint::millis(40 * u64::from(index)),
+            duration: TimeDelta::millis(40),
+            keyframe: true,
+        };
+        let mut samples = [sample(0, 0, 15), sample(1, 15, 10)];
+        retain_hdr10_samples(&mut samples, &mut payload, 2).unwrap();
+        assert_eq!(payload, [picture, picture].concat());
+        assert_eq!(samples, [sample(0, 0, 5), sample(1, 5, 5)]);
+        assert!(retain_hdr10_samples(&mut [sample(0, 0, 5)], &mut rpu.to_vec(), 2).is_err());
+    }
 
     fn h264_rate_plan(durations: &[TimeDelta]) -> ChunkPlan {
         ChunkPlan {

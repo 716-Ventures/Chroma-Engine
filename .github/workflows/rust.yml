@@ -3,7 +3,7 @@ name: Rust
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, codex/premium-formats]
   schedule:
     - cron: "17 9 * * 1"
 

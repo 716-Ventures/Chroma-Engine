@@ -14,6 +14,18 @@ struct Cluster {
     end: u64,
 }
 
+// Five little-endian 64-bit fields: payload, end, timecode, first PTS, last PTS.
+const SEEK_ROW_BYTES: usize = 5 * size_of::<u64>();
+const SEEK_DIGEST_BYTES: usize = 32;
+const MAX_SEEK_INDEX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+struct IndexedCluster {
+    cluster: Cluster,
+    first_ms: u64,
+    last_ms: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct MatroskaFileIndex {
     metadata: MatroskaBasicMetadata,
@@ -23,6 +35,7 @@ pub(crate) struct MatroskaFileIndex {
     scale: u64,
     segment: Option<FileElement>,
     anchors: Vec<(u64, u64)>,
+    timed_clusters: Vec<IndexedCluster>,
 }
 
 impl MatroskaFileIndex {
@@ -40,6 +53,7 @@ impl MatroskaFileIndex {
             scale,
             segment: None,
             anchors: Vec::new(),
+            timed_clusters: Vec::new(),
         };
         let mut offset = 0;
         let mut visits = 0;
@@ -61,6 +75,7 @@ impl MatroskaFileIndex {
             }
             index.cues = Some(indexed.bytes);
             index.anchors = indexed.anchors;
+            index.timed_clusters = index.load_seek_index(source).unwrap_or_default();
             source.validate_current()?;
             return Ok(index);
         }
@@ -119,6 +134,151 @@ impl MatroskaFileIndex {
         }
         source.validate_current()?;
         Ok(index)
+    }
+
+    fn load_seek_index(&self, source: &MediaSource) -> Option<Vec<IndexedCluster>> {
+        self.load_seek_index_at(source, &source.matroska_seek_path()?)
+    }
+
+    fn load_seek_index_at(
+        &self,
+        source: &MediaSource,
+        filename: &std::path::Path,
+    ) -> Option<Vec<IndexedCluster>> {
+        let cap = source.policy().metadata_bytes.min(MAX_SEEK_INDEX_BYTES);
+        let input = std::fs::File::open(filename).ok()?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        input.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+        // A truncated sidecar can still end on a valid row boundary. Fall back
+        // to the source cues instead of silently dropping later clusters.
+        use sha2::{Digest, Sha256};
+        let (rows, digest) = bytes.split_at(bytes.len().checked_sub(SEEK_DIGEST_BYTES)?);
+        if bytes.len() > cap
+            || !rows.len().is_multiple_of(SEEK_ROW_BYTES)
+            || Sha256::digest(rows)[..] != *digest
+        {
+            return None;
+        }
+        let segment = self.segment?;
+        let clusters: Vec<_> = rows
+            .as_chunks::<SEEK_ROW_BYTES>()
+            .0
+            .iter()
+            .map(|row| {
+                let [payload, end, timecode, first_ms, last_ms] = std::array::from_fn(|field| {
+                    let offset = field * size_of::<u64>();
+                    u64::from_le_bytes(row[offset..][..size_of::<u64>()].try_into().unwrap())
+                });
+                let timecode = timecode as i64;
+                IndexedCluster {
+                    cluster: Cluster {
+                        payload,
+                        end,
+                        timecode,
+                        time_ms: matroska_timecode_to_ms(timecode, self.scale),
+                    },
+                    first_ms,
+                    last_ms,
+                }
+            })
+            .collect();
+        (!clusters.is_empty()
+            && clusters.iter().all(|row| {
+                row.first_ms <= row.last_ms
+                    && row.cluster.payload >= segment.payload
+                    && row.cluster.payload < row.cluster.end
+                    && row.cluster.end <= segment.end
+            })
+            && clusters
+                .windows(2)
+                .all(|pair| pair[0].cluster.end <= pair[1].cluster.payload))
+        .then_some(clusters)
+    }
+
+    pub(crate) fn prepare_seek_index(&self, source: &MediaSource) -> Result<usize> {
+        let Some(filename) = source.matroska_seek_path() else {
+            return Ok(0);
+        };
+        self.prepare_seek_index_at(source, &filename)
+    }
+
+    fn prepare_seek_index_at(
+        &self,
+        source: &MediaSource,
+        filename: &std::path::Path,
+    ) -> Result<usize> {
+        if !self.timed_clusters.is_empty() || self.anchors.is_empty() {
+            return Ok(self.timed_clusters.len());
+        }
+        let segment = self
+            .segment
+            .ok_or_else(|| anyhow::anyhow!("Missing Segment"))?;
+        let mut offset = segment.payload;
+        let mut visits = 0;
+        let mut clusters: Vec<IndexedCluster> = Vec::new();
+        while offset < segment.end {
+            visit(&mut visits)?;
+            let element = source.element_at(offset, segment.end)?;
+            if element.unknown_size {
+                bail!("unknown-size Matroska children require a finalized source");
+            }
+            offset = element.end;
+            if element.id != 0x1f43_b675 {
+                continue;
+            }
+            // Each cluster has its own element budget. Long, valid albums and films can
+            // contain millions of audio blocks across individually small clusters.
+            let mut cluster_visits = 0;
+            let cluster = read_cluster(source, element, self.scale, &mut cluster_visits)?;
+            let (mut first_ms, mut last_ms) = (u64::MAX, 0);
+            scan_cluster(
+                source,
+                &cluster,
+                self.scale,
+                &mut cluster_visits,
+                &mut |_, timestamp| {
+                    first_ms = first_ms.min(timestamp);
+                    last_ms = last_ms.max(timestamp);
+                    Ok(false)
+                },
+            )?;
+            if first_ms > last_ms {
+                continue;
+            }
+            clusters.push(IndexedCluster {
+                cluster,
+                first_ms,
+                last_ms,
+            });
+            source.policy().check(
+                "Matroska seek index",
+                clusters
+                    .len()
+                    .saturating_mul(SEEK_ROW_BYTES)
+                    .saturating_add(SEEK_DIGEST_BYTES),
+                source.policy().metadata_bytes.min(MAX_SEEK_INDEX_BYTES),
+            )?;
+        }
+        source.validate_current()?;
+        if !clusters.is_empty() {
+            let mut bytes = Vec::with_capacity(clusters.len() * SEEK_ROW_BYTES);
+            for row in &clusters {
+                for field in [
+                    row.cluster.payload,
+                    row.cluster.end,
+                    row.cluster.timecode as u64,
+                    row.first_ms,
+                    row.last_ms,
+                ] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            use sha2::{Digest, Sha256};
+            bytes.extend(Sha256::digest(&bytes));
+            crate::output::publish_bytes(filename, &bytes)?;
+        }
+        Ok(clusters.len())
     }
 
     pub(crate) fn plan(
@@ -261,7 +421,7 @@ impl MatroskaFileIndex {
         let mut video_started = vec![false; windows.len()];
         let mut video_ended = vec![false; windows.len()];
         let limits = source.policy().parse_limits();
-        self.for_each_block(source, start, end, |block, timestamp| {
+        let mut collect = |block: &ClusterBlock, timestamp| {
             if let Some(track_index) = selected
                 .iter()
                 .position(|track| track.number == block.track_number)
@@ -299,8 +459,18 @@ impl MatroskaFileIndex {
                     .ok_or_else(|| anyhow::anyhow!("Matroska packet budget exceeded"))?;
                 }
             }
-            Ok(())
-        })?;
+            Ok(selected
+                .iter()
+                .zip(&video_ended)
+                .all(|(track, ended)| track.kind != MatroskaTrackKind::Video || *ended))
+        };
+        if self.timed_clusters.is_empty() {
+            self.for_each_block(source, start, end, |block, time| {
+                collect(block, time).map(|_| ())
+            })?;
+        } else {
+            self.for_each_indexed_block(source, start, end, true, collect)?;
+        }
         for (output, selected) in output.iter_mut().zip(&selected) {
             if output.packets.is_empty() {
                 bail!("no packets in Matroska time window");
@@ -398,6 +568,48 @@ impl MatroskaFileIndex {
             Ok(false)
         })
     }
+    fn for_each_indexed_block(
+        &self,
+        source: &MediaSource,
+        start: u64,
+        end: u64,
+        preserve_decode_tail: bool,
+        mut consume: impl FnMut(&ClusterBlock, u64) -> Result<bool>,
+    ) -> Result<()> {
+        let overlaps = |row: &IndexedCluster| row.last_ms >= start && row.first_ms <= end;
+        let Some(first) = self.timed_clusters.iter().position(overlaps) else {
+            return Ok(());
+        };
+        let last = self
+            .timed_clusters
+            .iter()
+            .rposition(overlaps)
+            .unwrap_or(first);
+        let mut visits = 0;
+        let mut reached_boundary = false;
+        for (index, row) in self.timed_clusters.iter().enumerate().skip(first) {
+            if index > last && (!preserve_decode_tail || reached_boundary) {
+                break;
+            }
+            let stop = scan_cluster(
+                source,
+                &row.cluster,
+                self.scale,
+                &mut visits,
+                &mut |block, time| {
+                    reached_boundary = consume(block, time)?;
+                    // Remaining overlapping clusters may contain late audio, even
+                    // once the next video keyframe has arrived in byte order.
+                    Ok(reached_boundary && (!preserve_decode_tail || index > last))
+                },
+            )?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn for_each_block_until(
         &self,
         source: &MediaSource,
@@ -407,6 +619,9 @@ impl MatroskaFileIndex {
     ) -> Result<()> {
         let span = matroska_timecode_to_ms(32768, self.scale).saturating_add(1);
         let mut visits = 0;
+        if !self.timed_clusters.is_empty() {
+            return self.for_each_indexed_block(source, start, end, false, consume);
+        }
         if !self.anchors.is_empty() {
             let segment = self
                 .segment
@@ -1080,6 +1295,34 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn persisted_cluster_index_matches_the_cue_reader() {
+        let (dir, path, _) = cluster_fixture(true, true);
+        let source = MediaSource::open_packet_copy(&path).unwrap();
+        let mut index = MatroskaFileIndex::open(&source).unwrap();
+        let sidecar = dir.path().join("clusters.idx");
+        let windows = [(44_878, 55_305), (87_900, 100_000), (130_000, 140_000)];
+        let expected =
+            windows.map(|(start, end)| index.packets(&source, &["v0", "a0"], start, end).unwrap());
+        let written = index.prepare_seek_index_at(&source, &sidecar).unwrap();
+        index.timed_clusters = index.load_seek_index_at(&source, &sidecar).unwrap();
+        assert!(written > 0);
+        assert_eq!(index.timed_clusters.len(), written);
+        for ((start, end), expected) in windows.into_iter().zip(expected) {
+            let actual = index.packets(&source, &["v0", "a0"], start, end).unwrap();
+            assert_eq!(actual, expected, "window {start}..{end}");
+        }
+        let mut bytes = std::fs::read(&sidecar).unwrap();
+        bytes[16] ^= 1;
+        std::fs::write(&sidecar, &bytes).unwrap();
+        assert!(index.load_seek_index_at(&source, &sidecar).is_none());
+        bytes[16] ^= 1;
+        std::fs::write(&sidecar, &bytes[super::SEEK_ROW_BYTES..]).unwrap();
+        assert!(index.load_seek_index_at(&source, &sidecar).is_none());
+        std::fs::write(&sidecar, b"corrupt").unwrap();
+        assert!(index.load_seek_index_at(&source, &sidecar).is_none());
+    }
+
     #[test]
     fn regressing_cluster_bases_preserve_packet_timing_and_bounded_cue_reads() {
         for indexed in [true, false] {
