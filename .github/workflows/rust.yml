@@ -166,6 +166,8 @@ jobs:
           key: fuzz-v3-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
       - name: Install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --locked
+      - name: Install the tested compiler for uninstrumented seed generation
+        run: rustup toolchain install 1.97.1 --profile minimal
       - name: Seed container and fragment fuzzers with valid synthetic structure
         # Keep the uninstrumented fixture tools out of the sanitizer build cache.
         env:
@@ -175,9 +177,9 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/containers fuzz/corpus/fmp4 fuzz/corpus/subtitles
           cp fuzz/seeds/subtitles/* fuzz/corpus/subtitles/
-          cargo +nightly run --locked --example make-test-media -- fuzz/corpus/containers/generated.mkv 6
-          cargo +nightly run --locked --bin chroma-engine -- transcode-fmp4-segments fuzz/corpus/containers/generated.mkv fuzz/corpus/fmp4 --start-index 0 --count 2 --video-mode copy
-          cargo +nightly clean --target-dir "$CARGO_TARGET_DIR"
+          cargo +1.97.1 run --locked --example make-test-media -- fuzz/corpus/containers/generated.mkv 6
+          cargo +1.97.1 run --locked --bin chroma-engine -- transcode-fmp4-segments fuzz/corpus/containers/generated.mkv fuzz/corpus/fmp4 --start-index 0 --count 2 --video-mode copy
+          cargo +1.97.1 clean --target-dir "$CARGO_TARGET_DIR"
           df -h .
       - name: Compile fuzz targets
         run: |
