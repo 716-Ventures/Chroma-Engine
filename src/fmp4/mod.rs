@@ -407,7 +407,9 @@ pub fn samples_from_packets_with_timescale(
     packets: &[PacketRef],
     timescale: u32,
 ) -> Vec<Fmp4Sample> {
-    let samples = packets
+    // Version-1 trun stores signed offsets. Shifting each fragment's CTS
+    // independently changes presentation times at GOP boundaries.
+    packets
         .iter()
         .map(|packet| {
             let duration = rescale_time(
@@ -441,12 +443,7 @@ pub fn samples_from_packets_with_timescale(
                 composition_time_offset,
             }
         })
-        .collect::<Vec<_>>();
-
-    // Version-1 trun stores signed offsets. Shifting each fragment's CTS
-    // independently changes presentation times at GOP boundaries.
-
-    samples
+        .collect()
 }
 
 /// Builds one fMP4 fragment track from contiguous encoded audio frames.

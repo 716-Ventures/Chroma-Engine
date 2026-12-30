@@ -6031,10 +6031,10 @@ DEALINGS IN THE SOFTWARE.
 - rustc-hash 1.1.0 — https://github.com/rust-lang-nursery/rustc-hash
 - rustix 1.1.6 — https://github.com/bytecodealliance/rustix
 - rustversion 1.0.23 — https://github.com/dtolnay/rustversion
-- serde 1.0.229 — https://github.com/serde-rs/serde
-- serde_core 1.0.229 — https://github.com/serde-rs/serde
-- serde_derive 1.0.229 — https://github.com/serde-rs/serde
-- serde_json 1.0.150 — https://github.com/serde-rs/json
+- serde 1.0.230 — https://github.com/serde-rs/serde
+- serde_core 1.0.230 — https://github.com/serde-rs/serde
+- serde_derive 1.0.230 — https://github.com/serde-rs/serde
+- serde_json 1.0.157 — https://github.com/serde-rs/json
 - syn 2.0.119 — https://github.com/dtolnay/syn
 - syn 3.0.0 — https://github.com/dtolnay/syn
 - system-deps 7.0.8 — https://github.com/gdesmott/system-deps
