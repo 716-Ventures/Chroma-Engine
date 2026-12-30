@@ -6024,7 +6024,7 @@ DEALINGS IN THE SOFTWARE.
 - once_cell 1.21.4 — https://github.com/matklad/once_cell
 - paste 1.0.15 — https://github.com/dtolnay/paste
 - pastey 0.1.1 — https://github.com/as1100k/pastey
-- pin-project-lite 0.2.17 — https://github.com/taiki-e/pin-project-lite
+- pin-project-lite 0.2.19 — https://github.com/taiki-e/pin-project-lite
 - prettyplease 0.2.37 — https://github.com/dtolnay/prettyplease
 - proc-macro2 1.0.107 — https://github.com/dtolnay/proc-macro2
 - quote 1.0.47 — https://github.com/dtolnay/quote
