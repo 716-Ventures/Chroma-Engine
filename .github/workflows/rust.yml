@@ -18,14 +18,14 @@ jobs:
   test:
     name: ${{ matrix.os }} / Rust ${{ matrix.toolchain }}
     env:
-      # Match the native Homebrew libraries shipped by the macOS 15 runners.
+      # Keep the deployment target aligned with the desktop package.
       MACOSX_DEPLOYMENT_TARGET: "15.5"
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-26, ubuntu-latest, windows-latest]
         toolchain: ["1.90.0", "1.97.1"]
     steps:
       - name: Checkout
@@ -197,7 +197,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26
             features: ""
           - os: ubuntu-latest
             features: "--features linux-vaapi,linux-nvidia"
