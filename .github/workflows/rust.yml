@@ -141,9 +141,9 @@ jobs:
   fuzz-smoke:
     name: Fuzz target smoke
     env:
-      RUSTUP_TOOLCHAIN: nightly
+      RUSTUP_TOOLCHAIN: nightly-2026-10-19
       # Avoid compiling several large instrumented codecs concurrently.
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: "1"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -151,7 +151,7 @@ jobs:
       - name: Rust nightly
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
-          toolchain: nightly
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Verify active compiler
         run: rustc --version --verbose
       - name: Native AV1 decoder
@@ -163,9 +163,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             fuzz/target
-          key: fuzz-v3-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
+          key: fuzz-v3-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Install the tested compiler for uninstrumented seed generation
         run: rustup toolchain install 1.97.1 --profile minimal
       - name: Seed container and fragment fuzzers with valid synthetic structure
@@ -183,16 +183,16 @@ jobs:
           df -h .
       - name: Compile fuzz targets
         run: |
-          cargo +nightly metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
-          cargo +nightly fuzz build
+          cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
+          cargo fuzz build
       - name: Smoke fuzz containers
-        run: cargo +nightly fuzz run containers -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
+        run: cargo fuzz run containers -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
       - name: Smoke fuzz codecs
-        run: cargo +nightly fuzz run codecs -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
+        run: cargo fuzz run codecs -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
       - name: Smoke fuzz subtitles
-        run: cargo +nightly fuzz run subtitles -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
+        run: cargo fuzz run subtitles -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
       - name: Smoke fuzz fmp4
-        run: cargo +nightly fuzz run fmp4 -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
+        run: cargo fuzz run fmp4 -- -max_total_time=60 -timeout=10 -rss_limit_mb=512
 
   release-build:
     name: Auditable release build / ${{ matrix.os }}
