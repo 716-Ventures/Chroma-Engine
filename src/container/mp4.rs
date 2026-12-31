@@ -923,7 +923,11 @@ impl SampleTable {
                     key_aligned = packet_is_keyframe;
                 }
 
-                last_end_ms = packet_end_ms;
+                last_end_ms = if should_cut {
+                    packet_end_ms
+                } else {
+                    last_end_ms.max(packet_end_ms)
+                };
                 sample_index += 1;
             }
         }
@@ -2001,6 +2005,31 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn reordered_frames_extend_both_packet_and_sample_table_chunks() {
+        let table = SampleTable {
+            sample_sizes: vec![1; 8],
+            sample_durations: vec![40; 8],
+            composition_offsets: vec![0, 80, -40, -40, 0, 80, -40, -40],
+            keyframes: vec![true, false, false, false, true, false, false, false],
+            chunk_offsets: vec![0],
+            sample_to_chunk: vec![SampleToChunk {
+                first_chunk: 1,
+                samples_per_chunk: 8,
+            }],
+        };
+        let scale = TimeScale {
+            units_per_second: 1000,
+        };
+        let direct = table.chunk_plan("v0", scale, 160);
+        let indexed = plan_track_chunks("v0", &table.into_packets(scale), 160);
+        assert_eq!(direct, indexed);
+        assert_eq!(direct.chunks.len(), 2);
+        for chunk in direct.chunks {
+            assert_eq!(chunk.duration.as_millis(), 160);
+        }
+    }
 
     #[test]
     fn chunk_bandwidth_uses_sample_bytes_and_normalized_segment_duration() {

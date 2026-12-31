@@ -323,8 +323,31 @@ pub fn interleaved_media_fragment(
     tracks: &[Fmp4FragmentTrack],
     timescales: &[u32],
 ) -> Result<Vec<u8>> {
+    interleaved_media_fragment_limited(sequence, tracks, timescales, usize::MAX)
+}
+
+pub(crate) fn interleaved_media_fragment_limited(
+    sequence: u32,
+    tracks: &[Fmp4FragmentTrack],
+    timescales: &[u32],
+    limit: usize,
+) -> Result<Vec<u8>> {
     let (mut output, runs) = interleaved_header(sequence, tracks, timescales)?;
-    let payload = tracks.iter().map(|t| t.payload.len()).sum();
+    // Count the serialized moof (including every trun) and mdat header
+    // before reserving or copying any payload into the final fragment.
+    let requested = tracks.iter().try_fold(output.len(), |len, track| {
+        len.checked_add(track.payload.len())
+            .ok_or_else(|| anyhow::anyhow!("fragment overflow"))
+    })?;
+    if requested > limit {
+        return Err(crate::ResourceError::Exceeded {
+            resource: "HLS output",
+            requested: requested as u64,
+            limit: limit as u64,
+        }
+        .into());
+    }
+    let payload = requested - output.len();
     output.try_reserve_exact(payload)?;
     for run in runs {
         output.extend_from_slice(&tracks[run.track].payload[run.bytes]);

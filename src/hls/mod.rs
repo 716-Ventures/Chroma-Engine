@@ -31,7 +31,7 @@ use crate::{
     error::EngineErrorCode,
     fmp4::{
         Fmp4FragmentTrack, Fmp4SampleEntry, Fmp4Track, Fmp4TrackKind, decode_time_for_timescale,
-        init_segment, interleaved_media_fragment, samples_from_packets_with_timescale,
+        init_segment, interleaved_media_fragment_limited, samples_from_packets_with_timescale,
     },
     output::publish_bytes,
     packet::{ChunkPlan, PacketRef},
@@ -226,6 +226,8 @@ pub struct HlsVodPlan {
 }
 
 /// Builds a multi-audio HLS master playlist plan around one shared video playlist.
+/// The first requested default wins. Unsafe quoted text is normalized and
+/// CODECS is omitted if any input cannot be represented as a codec identifier.
 pub fn plan_multi_audio_hls_outputs(
     video_track_id: &str,
     video_codec: &str,
@@ -234,11 +236,20 @@ pub fn plan_multi_audio_hls_outputs(
 ) -> HlsMultiAudioOutputPlan {
     let audio_group_id = "audio".to_string();
     let video_playlist_uri = "video/playlist.m3u8".to_string();
+    let mut paths = std::collections::HashSet::new();
+    let default_index = audio_inputs.iter().position(|input| input.default);
     let audio_renditions = audio_inputs
         .iter()
         .enumerate()
         .map(|(index, input)| {
-            let safe_id = safe_hls_path_component(&input.track_id);
+            let base = safe_hls_path_component(&input.track_id);
+            let mut safe_id = base.clone();
+            // Treat paths as case-insensitive for deployment on macOS and Windows.
+            let mut suffix = index;
+            while !paths.insert(safe_id.to_ascii_lowercase()) {
+                safe_id = format!("{base}_{suffix}");
+                suffix += 1;
+            }
             HlsAudioRendition {
                 track_id: input.track_id.clone(),
                 codec: input.codec.clone(),
@@ -247,7 +258,7 @@ pub fn plan_multi_audio_hls_outputs(
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("Audio {}", index + 1)),
-                default: input.default,
+                default: Some(index) == default_index,
                 playlist_uri: format!("audio/{safe_id}/playlist.m3u8"),
             }
         })
@@ -392,7 +403,7 @@ impl HlsVodPlan {
 
     fn from_source(source: MappedMediaFile, options: HlsOptions) -> Result<Self> {
         let bytes = &source;
-        let tracks = if mp4::looks_like_mp4(bytes.metadata()) {
+        let mut tracks = if mp4::looks_like_mp4(bytes.metadata()) {
             hls_tracks_from_mp4(bytes, options.audio_track_id.as_deref())?
         } else if matroska::looks_like_ebml(bytes.metadata()) {
             hls_tracks_from_matroska(bytes, options.audio_track_id.as_deref())?
@@ -412,7 +423,7 @@ impl HlsVodPlan {
             bail!("native HLS could not build keyframe-aligned segment windows");
         }
         let target_duration_seconds = target_duration_seconds_for_windows(&windows);
-        let bandwidth_bits_per_second = estimate_hls_bandwidth_bits_per_second(&tracks, &windows);
+        let bandwidth_bits_per_second = index_windows_and_estimate_bandwidth(&mut tracks, &windows);
 
         Ok(Self {
             source,
@@ -647,7 +658,7 @@ fn multi_audio_master_playlist_body(
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
     for rendition in audio_renditions {
         let default = if rendition.default { "YES" } else { "NO" };
-        let autoselect = if rendition.language.is_some() {
+        let autoselect = if rendition.default || rendition.language.is_some() {
             "YES"
         } else {
             "NO"
@@ -665,26 +676,38 @@ fn multi_audio_master_playlist_body(
         ));
     }
 
-    let codecs = hls_variant_codecs(video_codec, audio_renditions);
+    let codecs = hls_variant_codecs(video_codec, audio_renditions)
+        .map(|value| format!(",CODECS=\"{value}\""))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth_bits_per_second},CODECS=\"{codecs}\",AUDIO=\"{}\"\n{video_playlist_uri}\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth_bits_per_second}{codecs},AUDIO=\"{}\"\n{video_playlist_uri}\n",
         escape_hls_attr(audio_group_id)
     ));
     out
 }
 
-fn hls_variant_codecs(video_codec: &str, audio_renditions: &[HlsAudioRendition]) -> String {
-    let mut codecs = vec![video_codec.to_string()];
-    for rendition in audio_renditions {
-        if !codecs.iter().any(|codec| codec == &rendition.codec) {
-            codecs.push(rendition.codec.clone());
+fn hls_variant_codecs(video_codec: &str, audio_renditions: &[HlsAudioRendition]) -> Option<String> {
+    let mut codecs = Vec::new();
+    for codec in
+        std::iter::once(video_codec).chain(audio_renditions.iter().map(|a| a.codec.as_str()))
+    {
+        if codec.is_empty()
+            || !codec
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        if !codecs.contains(&codec) {
+            codecs.push(codec);
         }
     }
-    codecs.join(",")
+    Some(codecs.join(","))
 }
 
 fn escape_hls_attr(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    // HLS quoted strings have no backslash escape for double quotes.
+    value.replace(|ch: char| ch.is_control() || ch == '"', " ")
 }
 
 fn safe_hls_path_component(value: &str) -> String {
@@ -713,12 +736,26 @@ struct HlsTrackSet {
 
 #[derive(Debug, Clone)]
 struct HlsTrack {
+    // Empty for a source already read as a single Matroska window.
+    ranges: Vec<std::ops::Range<usize>>,
     id: String,
     codec_string: String,
     timescale: u32,
     packets: Vec<PacketRef>,
     payload: PayloadKind,
     fmp4_sample_entry: Option<Fmp4SampleEntry>,
+}
+
+impl HlsTrack {
+    // The range can include packets from adjacent windows in decode order.
+    // Keep the PTS filter even when this index is available.
+    fn candidates(&self, window: SegmentWindow) -> &[PacketRef] {
+        if self.ranges.is_empty() {
+            &self.packets
+        } else {
+            &self.packets[self.ranges[window.index].clone()]
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1280,6 +1317,7 @@ fn hls_tracks_from_mp4(
 
     Ok(HlsTrackSet {
         video: HlsTrack {
+            ranges: Vec::new(),
             id: video_track_id,
             codec_string: video_config
                 .codec_string
@@ -1290,6 +1328,7 @@ fn hls_tracks_from_mp4(
             fmp4_sample_entry: video_fmp4_sample_entry,
         },
         audio: HlsTrack {
+            ranges: Vec::new(),
             id: audio_track_id,
             codec_string: audio_config
                 .codec_string
@@ -1449,6 +1488,7 @@ fn hls_tracks_from_matroska(
 
     Ok(HlsTrackSet {
         video: HlsTrack {
+            ranges: Vec::new(),
             id: video_track_id,
             codec_string: matroska_video_codec_string(video),
             timescale: video_packets
@@ -1460,6 +1500,7 @@ fn hls_tracks_from_matroska(
             fmp4_sample_entry: video_fmp4_sample_entry,
         },
         audio: HlsTrack {
+            ranges: Vec::new(),
             id: audio_track_id,
             codec_string: matroska_audio_codec_string(audio),
             timescale: audio_packets
@@ -1942,6 +1983,7 @@ fn matroska_hls_tracks_for_window(
 
     Ok(HlsTrackSet {
         video: HlsTrack {
+            ranges: Vec::new(),
             id: plan.video_track_id().to_string(),
             codec_string: plan.video_codec().to_string(),
             timescale: video_packets
@@ -1953,6 +1995,7 @@ fn matroska_hls_tracks_for_window(
             fmp4_sample_entry: matroska_video_fmp4_sample_entry(video)?,
         },
         audio: HlsTrack {
+            ranges: Vec::new(),
             id: plan.audio_track_id().to_string(),
             codec_string: plan.audio_codec().to_string(),
             timescale: audio_packets
@@ -2027,6 +2070,7 @@ fn matroska_hls_tracks_for_selected_window(
 
     Ok(HlsTrackSet {
         video: HlsTrack {
+            ranges: Vec::new(),
             id: video_track_id.clone(),
             codec_string: matroska_video_codec_string(video),
             timescale: video_packets
@@ -2038,6 +2082,7 @@ fn matroska_hls_tracks_for_selected_window(
             fmp4_sample_entry: matroska_video_fmp4_sample_entry(video)?,
         },
         audio: HlsTrack {
+            ranges: Vec::new(),
             id: audio_track_id.clone(),
             codec_string: matroska_audio_codec_string(audio),
             timescale: audio_packets
@@ -2193,9 +2238,12 @@ fn packet_end_ms(packet: &PacketRef) -> u64 {
         .saturating_add(packet.duration.as_millis())
 }
 
-fn estimate_hls_bandwidth_bits_per_second(tracks: &HlsTrackSet, windows: &[SegmentWindow]) -> u64 {
-    let video_bytes = track_bytes_by_window(&tracks.video, windows);
-    let audio_bytes = track_bytes_by_window(&tracks.audio, windows);
+fn index_windows_and_estimate_bandwidth(
+    tracks: &mut HlsTrackSet,
+    windows: &[SegmentWindow],
+) -> u64 {
+    let video_bytes = index_track_windows(&mut tracks.video, windows);
+    let audio_bytes = index_track_windows(&mut tracks.audio, windows);
     let max_bits_per_second = windows
         .iter()
         .enumerate()
@@ -2216,14 +2264,15 @@ fn estimate_hls_bandwidth_bits_per_second(tracks: &HlsTrackSet, windows: &[Segme
         .max(128_000)
 }
 
-fn track_bytes_by_window(track: &HlsTrack, windows: &[SegmentWindow]) -> Vec<u64> {
+fn index_track_windows(track: &mut HlsTrack, windows: &[SegmentWindow]) -> Vec<u64> {
+    track.ranges = vec![0..0; windows.len()];
     let mut out = vec![0_u64; windows.len()];
     if windows.is_empty() {
         return out;
     }
 
     let mut window_index = 0_usize;
-    for packet in &track.packets {
+    for (i, packet) in track.packets.iter().enumerate() {
         let pts = packet.pts.as_millis();
         // Packets are in decode order, so B-frame presentation timestamps can
         // move backwards across a window boundary. Keep the common sequential
@@ -2237,6 +2286,11 @@ fn track_bytes_by_window(track: &HlsTrack, windows: &[SegmentWindow]) -> Vec<u64
         if let Some(window) = windows.get(window_index)
             && pts >= window.start_ms
         {
+            let range = &mut track.ranges[window_index];
+            if range.end == 0 {
+                range.start = i;
+            }
+            range.end = i + 1;
             out[window_index] = out[window_index].saturating_add(u64::from(packet.size));
         }
     }
@@ -2249,7 +2303,9 @@ fn check_mux_budget(
     window: SegmentWindow,
     transport_stream: bool,
 ) -> Result<()> {
-    let mut output = 1024usize;
+    // For fMP4 preflight only the payload and per-sample minimum.
+    // The serializer checks the exact header before appending payload.
+    let mut output = if transport_stream { 1024usize } else { 0 };
     let mut compressed = 0usize;
     for track in [&tracks.video, &tracks.audio] {
         let (factor, private_bytes) = match &track.payload {
@@ -2274,7 +2330,7 @@ fn check_mux_budget(
             ),
             _ => (1, 7),
         };
-        for packet in &track.packets {
+        for packet in track.candidates(window) {
             let time = packet.pts.as_millis();
             if time < window.start_ms || time >= window.end_ms {
                 continue;
@@ -2326,7 +2382,7 @@ fn mux_segment(
     mux.write_pat_pmt();
 
     let mut samples = Vec::new();
-    for packet in &tracks.video.packets {
+    for packet in tracks.video.candidates(window) {
         let pts = packet.pts.as_millis();
         if pts < window.start_ms || pts >= window.end_ms {
             continue;
@@ -2339,7 +2395,7 @@ fn mux_segment(
             packet_to_payload(bytes, packet, &tracks.video.payload)?,
         ));
     }
-    for packet in &tracks.audio.packets {
+    for packet in tracks.audio.candidates(window) {
         let pts = packet.pts.as_millis();
         if pts < window.start_ms || pts >= window.end_ms {
             continue;
@@ -2383,8 +2439,8 @@ fn mux_fmp4_segment(
     window: SegmentWindow,
 ) -> Result<Vec<u8>> {
     check_mux_budget(bytes, tracks, window, false)?;
-    let video_packets = packets_in_window(&tracks.video.packets, window);
-    let audio_packets = packets_in_window(&tracks.audio.packets, window);
+    let video_packets = packets_in_window(tracks.video.candidates(window), window);
+    let audio_packets = packets_in_window(tracks.audio.candidates(window), window);
     if video_packets.is_empty() {
         bail!("fMP4 segment {} contains no video samples", window.index);
     }
@@ -2394,7 +2450,7 @@ fn mux_fmp4_segment(
 
     let video_payload = raw_packet_payload(bytes, &video_packets)?;
     let audio_payload = raw_packet_payload(bytes, &audio_packets)?;
-    Ok(interleaved_media_fragment(
+    Ok(interleaved_media_fragment_limited(
         window.index as u32 + 1,
         &[
             Fmp4FragmentTrack {
@@ -2423,6 +2479,7 @@ fn mux_fmp4_segment(
             },
         ],
         &[tracks.video.timescale, tracks.audio.timescale],
+        bytes.output_limit(),
     )?)
 }
 
@@ -2596,7 +2653,8 @@ mod tests {
 
     #[test]
     fn bandwidth_accounts_for_reordered_packets_and_outside_timestamps() {
-        let track = HlsTrack {
+        let mut track = HlsTrack {
+            ranges: Vec::new(),
             packets: [0, 1_000, 960, 2_000, 1_960, 3_000, 1_500]
                 .into_iter()
                 .map(|pts| PacketRef {
@@ -2631,7 +2689,7 @@ mod tests {
                 end_ms: 3_000,
             },
         ];
-        assert_eq!(track_bytes_by_window(&track, &windows), [20, 30, 10]);
+        assert_eq!(index_track_windows(&mut track, &windows), [20, 30, 10]);
     }
 
     #[test]
@@ -2640,6 +2698,56 @@ mod tests {
             HlsError::Unsupported("unsupported".to_string()).code(),
             EngineErrorCode::HlsUnsupported
         );
+    }
+
+    fn audio_input(id: &str) -> HlsAudioRenditionInput {
+        HlsAudioRenditionInput {
+            track_id: id.into(),
+            codec: "mp4a.40.2".into(),
+            language: None,
+            name: None,
+            default: true,
+        }
+    }
+
+    #[test]
+    fn audio_paths_survive_sanitization_case_and_suffix_collisions() {
+        let inputs = ["a.1", "a_1", "A_1", "a_1_1", "", "audio"].map(audio_input);
+        let plan = plan_multi_audio_hls_outputs("v0", "avc1", 1, &inputs);
+        let mut paths = std::collections::HashSet::new();
+        for audio in plan.audio_renditions {
+            assert!(paths.insert(audio.playlist_uri.to_ascii_lowercase()));
+            assert!(
+                plan.master_playlist
+                    .contains(&format!("URI=\"{}\"", audio.playlist_uri))
+            );
+        }
+    }
+
+    #[test]
+    fn only_first_default_is_selected_even_without_language() {
+        let plan =
+            plan_multi_audio_hls_outputs("v0", "avc1", 1, &[audio_input("a0"), audio_input("a1")]);
+        assert!(plan.audio_renditions[0].default);
+        assert!(!plan.audio_renditions[1].default);
+        assert_eq!(plan.master_playlist.matches("DEFAULT=YES").count(), 1);
+        assert!(plan.master_playlist.contains("DEFAULT=YES,AUTOSELECT=YES"));
+    }
+
+    #[test]
+    fn untrusted_attributes_cannot_add_lines_or_close_quotes() {
+        for (video, audio) in [("avc1\r\ninvalid", "ac-3"), ("avc1", "ac-3\",extra")] {
+            let mut input = audio_input("a0");
+            input.name = Some("English\"\nTitle".into());
+            input.language = Some("en\r\nUS".into());
+            input.codec = audio.into();
+            let plan = plan_multi_audio_hls_outputs("v0", video, 1, &[input]);
+            let text = plan.master_playlist;
+            assert_eq!(text.lines().count(), 5);
+            assert!(!text.contains('\r'));
+            assert!(text.contains("NAME=\"English  Title\",LANGUAGE=\"en  US\""));
+            assert!(!text.contains("CODECS="));
+        }
     }
 
     #[test]
@@ -2696,7 +2804,7 @@ mod tests {
         );
     }
 
-    fn test_plan_with_one_window() -> HlsVodPlan {
+    pub(super) fn test_plan_with_one_window() -> HlsVodPlan {
         let file = tempfile::NamedTempFile::new().expect("tempfile");
         std::fs::write(file.path(), [0_u8]).expect("seed temp file");
         let source = MappedMediaFile::open_packet_copy(file.path()).expect("open temp file");
@@ -2728,6 +2836,7 @@ mod tests {
             source,
             tracks: HlsTrackSet {
                 video: HlsTrack {
+                    ranges: Vec::new(),
                     id: "v0".to_string(),
                     codec_string: "avc1.640028".to_string(),
                     timescale: 1_000,
@@ -2743,6 +2852,7 @@ mod tests {
                     fmp4_sample_entry: None,
                 },
                 audio: HlsTrack {
+                    ranges: Vec::new(),
                     id: "a0".to_string(),
                     codec_string: "mp4a.40.2".to_string(),
                     timescale: 48_000,
@@ -2936,6 +3046,7 @@ mod tests {
         let bytes = b"vvvvvaaaaa";
         let tracks = HlsTrackSet {
             video: HlsTrack {
+                ranges: Vec::new(),
                 id: "v0".to_string(),
                 codec_string: "avc1.640028".to_string(),
                 timescale: 1_000,
@@ -2955,6 +3066,7 @@ mod tests {
                 }),
             },
             audio: HlsTrack {
+                ranges: Vec::new(),
                 id: "a0".to_string(),
                 codec_string: "mp4a.40.2".to_string(),
                 timescale: 1_000,
@@ -3008,8 +3120,9 @@ mod tests {
             duration: crate::packet::TimeDelta { units: 1, scale },
             keyframe: true,
         };
-        let tracks = HlsTrackSet {
+        let mut tracks = HlsTrackSet {
             video: HlsTrack {
+                ranges: Vec::new(),
                 id: "v0".to_string(),
                 codec_string: "avc1.640028".to_string(),
                 timescale: 1_000,
@@ -3025,6 +3138,7 @@ mod tests {
                 fmp4_sample_entry: None,
             },
             audio: HlsTrack {
+                ranges: Vec::new(),
                 id: "a0".to_string(),
                 codec_string: "mp4a.40.2".to_string(),
                 timescale: 1_000,
@@ -3053,7 +3167,7 @@ mod tests {
         ];
 
         assert_eq!(
-            estimate_hls_bandwidth_bits_per_second(&tracks, &windows),
+            index_windows_and_estimate_bandwidth(&mut tracks, &windows),
             396_000
         );
         assert!(
@@ -3315,3 +3429,6 @@ mod tests {
         assert_eq!(sanitizer.sanitize(false, 5, 10), (11, 11));
     }
 }
+
+#[cfg(test)]
+mod benchmark;

@@ -477,7 +477,11 @@ impl TrackChunkPlanner {
             self.chunk_start_ms = packet_start_ms;
             self.key_aligned = packet.keyframe;
         }
-        self.last_end_ms = packet_end_ms;
+        self.last_end_ms = if should_cut {
+            packet_end_ms
+        } else {
+            self.last_end_ms.max(packet_end_ms)
+        };
         self.count += 1;
     }
 
